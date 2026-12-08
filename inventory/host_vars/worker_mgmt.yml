@@ -1,4 +1,26 @@
 ---
 # Control node (this machine). Confirmed.
 server_role: control-plane
-notes: "Ansible control node; manages fleet. Local connection."
+role_confirmed: true
+node:
+  enabled: true
+  maintenance: false
+  workload_eligible: true
+  ansible_runner_eligible: true
+  labels:
+    - general
+    - management
+    - ansible-runner
+  preferred_workloads: []
+  runtimes: [docker]
+  resources:
+    cpu_cores: 4
+    memory_mb: 7964
+    root_disk_gb: 16
+    data_disk_gb: 20
+  availability:
+    provider: instabox
+    idle_pause_possible: true
+    always_on_required: false
+    wake_method: ssh-or-provider-api
+  notes: "Current Ansible controller; on-demand. Not required for app runtime."

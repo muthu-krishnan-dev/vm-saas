@@ -1,0 +1,7 @@
+---
+# Nodes eligible to execute Ansible (portable, versioned project required).
+ansible_runner_enabled: true
+ansible_runner_priority: normal
+ansible_project_path: /data/home/infra-management
+ansible_project_repo: "" # set to git remote URL (source of truth)
+ansible_runner_lock_backend: file # future: coordinator lease

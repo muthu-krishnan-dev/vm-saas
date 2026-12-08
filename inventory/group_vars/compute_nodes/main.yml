@@ -1,0 +1,20 @@
+---
+# Generic compute pool defaults. No permanent app-role assignment.
+node_defaults:
+  enabled: true
+  workload_eligible: true
+  maintenance: false
+  scheduling_priority: normal
+  container_runtimes:
+    - docker
+  workload_types:
+    - general
+  preferred_workloads: []
+  availability:
+    provider: instabox
+    idle_pause_possible: true
+    wake_method: ssh-or-provider-api
+    always_on_required: false
+
+# Safety: do not wake nodes aggressively just for health checks.
+healthcheck_wake_idle_nodes: false

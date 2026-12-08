@@ -1,0 +1,21 @@
+# Example workload policy (NOT deployed). For future scheduler/orchestrator use.
+name: api-service
+type: api
+runtime: docker
+enabled: false
+resources:
+  cpu: 0.5
+  memory_mb: 512
+placement:
+  eligible_labels: [general]
+  preferred_labels: []
+  excluded_labels: [maintenance]
+  maintenance_exclude: true
+scaling:
+  min_replicas: 1
+  max_replicas: 3
+healthcheck:
+  type: http
+  path: /health
+restart_policy: on-failure
+stateful: false

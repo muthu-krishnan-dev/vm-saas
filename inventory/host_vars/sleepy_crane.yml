@@ -1,5 +1,14 @@
 ---
-# Placeholder peer. Confirm actual role/ID/access before mutating.
-server_role: database
+server_role: compute
 role_confirmed: false
-notes: "Static placeholder; unreachable until ID/key/cert/bootstrap confirmed."
+node:
+  enabled: true
+  maintenance: false
+  workload_eligible: true
+  ansible_runner_eligible: true
+  labels: [general, compute]
+  preferred_workloads: []
+  runtimes: [docker]
+  resources: {cpu_cores: 4, memory_mb: 7964, root_disk_gb: 16, data_disk_gb: 20}
+  availability: {provider: instabox, idle_pause_possible: true, always_on_required: false, wake_method: ssh-or-provider-api}
+  notes: "Generic compute node; previous 'database' label was placeholder preference only. No stateful workload assigned."
