@@ -1,0 +1,5 @@
+---
+# InstaBox VM added from provided SSH gateway endpoint. Confirm actual role before applying config.
+server_role: unassigned
+role_confirmed: false
+notes: "Reachable via ssh.instabox.sh gateway (ibssh user). Role unassigned until confirmed."

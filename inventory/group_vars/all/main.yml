@@ -13,6 +13,7 @@ automation_key_path: /data/home/infra-management/secrets/ssh/automation_ed25519
 ansible_python_interpreter: /usr/bin/python3
 ansible_ssh_common_args: >-
   -o IdentitiesOnly=yes
+  -o BatchMode=yes
   -o StrictHostKeyChecking=accept-new
   -o UserKnownHostsFile=/data/home/infra-management/secrets/ssh/known_hosts
   -o ConnectTimeout=20

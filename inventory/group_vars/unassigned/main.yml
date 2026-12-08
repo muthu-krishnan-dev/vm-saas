@@ -1,0 +1,5 @@
+---
+# Hosts with unconfirmed responsibility. Keep isolated until role is assigned.
+server_tier: unassigned
+ansible_port: 2222
+instabox_state_policy: wake-on-demand
