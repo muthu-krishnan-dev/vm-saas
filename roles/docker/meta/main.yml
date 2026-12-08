@@ -1,0 +1,6 @@
+---
+galaxy_info:
+  role_name: docker
+  description: Docker status and opt-in install plan for InstaBox fleet
+  min_ansible_version: "2.15"
+dependencies: []

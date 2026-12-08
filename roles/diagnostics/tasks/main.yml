@@ -1,0 +1,64 @@
+---
+- name: Collect disk usage
+  ansible.builtin.command: df -hT
+  register: diagnostics_df
+  changed_when: false
+  failed_when: false
+  when: diagnostics_collect_disk | bool
+  tags: [diagnostics, disk]
+
+- name: Collect memory information
+  ansible.builtin.command: free -h
+  register: diagnostics_free
+  changed_when: false
+  failed_when: false
+  tags: [diagnostics, memory]
+
+- name: Collect network interfaces
+  ansible.builtin.command: ip -br addr
+  register: diagnostics_ip
+  changed_when: false
+  failed_when: false
+  when: diagnostics_collect_network | bool
+  tags: [diagnostics, network]
+
+- name: Check docker binary
+  ansible.builtin.command: docker --version
+  register: diagnostics_docker_version
+  changed_when: false
+  failed_when: false
+  when: diagnostics_collect_docker | bool
+  tags: [diagnostics, docker]
+
+- name: Check docker service status
+  ansible.builtin.command: systemctl is-active docker
+  register: diagnostics_docker_service
+  changed_when: false
+  failed_when: false
+  when: diagnostics_collect_docker | bool
+  tags: [diagnostics, docker]
+
+- name: Build diagnostics summary
+  ansible.builtin.set_fact:
+    diagnostics_summary:
+      host: "{{ inventory_hostname }}"
+      hostname: "{{ ansible_facts.hostname | default(inventory_hostname) }}"
+      fqdn: "{{ ansible_facts.fqdn | default('unknown') }}"
+      os: "{{ ansible_facts.distribution | default('unknown') }} {{ ansible_facts.distribution_version | default('') }}"
+      kernel: "{{ ansible_facts.kernel | default('unknown') }}"
+      arch: "{{ ansible_facts.architecture | default('unknown') }}"
+      cpus: "{{ ansible_facts.processor_vcpus | default(ansible_facts.processor_count | default('unknown')) }}"
+      memory_mb: "{{ ansible_facts.memtotal_mb | default('unknown') }}"
+      default_ipv4: "{{ ansible_facts.default_ipv4.address | default('n/a') }}"
+      interfaces: "{{ diagnostics_ip.stdout_lines | default([]) }}"
+      disk: "{{ diagnostics_df.stdout_lines | default([]) }}"
+      memory: "{{ diagnostics_free.stdout_lines | default([]) }}"
+      docker_installed: "{{ (diagnostics_docker_version.rc | default(1)) == 0 }}"
+      docker_version: "{{ diagnostics_docker_version.stdout | default('not installed') }}"
+      docker_service: "{{ diagnostics_docker_service.stdout | default('unknown') }}"
+  tags: [diagnostics]
+
+- name: Show diagnostics summary
+  ansible.builtin.debug:
+    var: diagnostics_summary
+  tags: [diagnostics]

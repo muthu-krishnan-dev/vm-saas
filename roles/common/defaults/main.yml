@@ -1,0 +1,5 @@
+---
+# Common baseline role (safe, non-destructive).
+common_manage_packages: false
+common_packages: []
+common_timezone: ""

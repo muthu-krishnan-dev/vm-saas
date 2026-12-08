@@ -1,0 +1,8 @@
+---
+- name: Restart docker
+  ansible.builtin.service:
+    name: "{{ docker_service_name }}"
+    state: restarted
+  when:
+    - docker_install_enabled | bool
+    - docker_manage_service | bool

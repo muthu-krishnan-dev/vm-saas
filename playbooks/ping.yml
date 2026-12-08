@@ -1,0 +1,23 @@
+---
+- name: Fleet connectivity check (SSH reachability)
+  hosts: "{{ target_hosts | default('all_servers') }}"
+  gather_facts: false
+  any_errors_fatal: false
+  tasks:
+    - name: Ping host
+      ansible.builtin.ping:
+      register: ping_result
+      ignore_unreachable: true
+      tags: [ping, connectivity]
+
+    - name: Report reachable host
+      ansible.builtin.debug:
+        msg: "OK: {{ inventory_hostname }} is reachable"
+      when: ping_result is not unreachable and (ping_result.failed | default(false)) == false
+      tags: [ping, connectivity]
+
+    - name: Report unreachable host
+      ansible.builtin.debug:
+        msg: "UNREACHABLE: {{ inventory_hostname }} (idle-paused, missing key/cert, or network issue)"
+      when: ping_result is unreachable
+      tags: [ping, connectivity]

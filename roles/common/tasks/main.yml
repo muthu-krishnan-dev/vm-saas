@@ -1,0 +1,25 @@
+---
+- name: Ensure Ansible tmp directory exists
+  ansible.builtin.file:
+    path: /tmp/ansible
+    state: directory
+    mode: "0755"
+  tags: [common, baseline]
+
+- name: Gather minimal identity facts
+  ansible.builtin.debug:
+    msg:
+      host: "{{ inventory_hostname }}"
+      fqdn: "{{ ansible_facts.fqdn | default(inventory_hostname) }}"
+      os: "{{ ansible_facts.distribution | default('unknown') }} {{ ansible_facts.distribution_version | default('') }}"
+      kernel: "{{ ansible_facts.kernel | default('unknown') }}"
+  tags: [common, baseline]
+
+- name: Optionally install baseline packages (disabled by default)
+  ansible.builtin.package:
+    name: "{{ common_packages }}"
+    state: present
+  when:
+    - common_manage_packages | bool
+    - common_packages | length > 0
+  tags: [common, packages]

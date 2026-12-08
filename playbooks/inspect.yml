@@ -1,0 +1,30 @@
+---
+- name: Inspect fleet hosts (read-only)
+  hosts: "{{ target_hosts | default('all_servers') }}"
+  gather_facts: true
+  any_errors_fatal: false
+  ignore_unreachable: true
+  tasks:
+    - name: Show host summary
+      ansible.builtin.debug:
+        msg:
+          host: "{{ inventory_hostname }}"
+          role: "{{ server_role | default(workload_role | default('unknown')) }}"
+          instabox_id: "{{ instabox_id | default('') }}"
+          instabox_name: "{{ instabox_name | default('') }}"
+          os: "{{ ansible_facts.distribution | default('n/a') }} {{ ansible_facts.distribution_version | default('') }}"
+          kernel: "{{ ansible_facts.kernel | default('n/a') }}"
+          vcpus: "{{ ansible_facts.processor_vcpus | default(ansible_facts.processor_count | default('n/a')) }}"
+          memory_mb: "{{ ansible_facts.memtotal_mb | default('n/a') }}"
+          default_ipv4: "{{ ansible_facts.default_ipv4.address | default('n/a') }}"
+      tags: [inspect, summary]
+
+    - name: Record full facts snapshot on the controller
+      ansible.builtin.copy:
+        dest: "{{ project_root | default('/data/home/infra-management') }}/logs/facts-{{ inventory_hostname }}.json"
+        content: "{{ ansible_facts | to_nice_json }}"
+        mode: "0644"
+      delegate_to: localhost
+      become: false
+      when: ansible_facts is defined
+      tags: [inspect, facts]

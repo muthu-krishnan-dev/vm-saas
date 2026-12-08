@@ -1,0 +1,6 @@
+---
+# Security role is audit-first. No firewall/SSH changes by default.
+security_apply_changes: false
+security_expected_ssh_port: 22
+security_check_password_auth: true
+security_check_root_login: true

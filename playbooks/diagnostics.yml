@@ -1,0 +1,19 @@
+---
+- name: Diagnostics for reachable fleet hosts
+  hosts: "{{ target_hosts | default('all_servers') }}"
+  gather_facts: true
+  any_errors_fatal: false
+  ignore_unreachable: true
+  roles:
+    - role: diagnostics
+      tags: [diagnostics]
+
+- name: Diagnostics reachability report (controller)
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: List unreachable hosts from this run
+      ansible.builtin.debug:
+        msg: >-
+          Unreachable hosts: {{ ansible_play_hosts_all | difference(ansible_play_hosts) | list }}
+      tags: [diagnostics, report]

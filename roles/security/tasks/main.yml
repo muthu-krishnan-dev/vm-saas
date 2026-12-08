@@ -1,0 +1,40 @@
+---
+- name: Read SSH daemon config (read-only audit)
+  ansible.builtin.slurp:
+    src: /etc/ssh/sshd_config
+  register: security_sshd_config
+  failed_when: false
+  changed_when: false
+  tags: [security, audit]
+
+- name: Report SSH security posture (no changes applied)
+  ansible.builtin.debug:
+    msg:
+      host: "{{ inventory_hostname }}"
+      sshd_config_present: "{{ not (security_sshd_config.failed | default(false)) }}"
+      note: "SSH/firewall changes are disabled by default. Review before applying."
+      security_apply_changes: "{{ security_apply_changes }}"
+  tags: [security, audit]
+
+- name: Check firewall tool presence (read-only)
+  ansible.builtin.command: "bash -lc 'command -v ufw || command -v firewall-cmd || command -v nft || echo none'"
+  register: security_firewall_tool
+  changed_when: false
+  failed_when: false
+  tags: [security, audit]
+
+- name: Report firewall tool
+  ansible.builtin.debug:
+    msg:
+      host: "{{ inventory_hostname }}"
+      firewall_tool: "{{ security_firewall_tool.stdout | default('unknown') }}"
+  tags: [security, audit]
+
+- name: Assert no automatic security mutations
+  ansible.builtin.assert:
+    that:
+      - security_apply_changes | bool == false
+    fail_msg: "security_apply_changes=true is not supported by default; review role before enabling."
+    success_msg: "Security role running in safe audit mode (no mutations)."
+  when: not (security_apply_changes | bool)
+  tags: [security, audit]

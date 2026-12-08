@@ -1,0 +1,11 @@
+---
+# Security audit (read-only). Does NOT modify SSH/firewall.
+- name: Security audit
+  hosts: "{{ target_hosts | default('all_servers') }}"
+  gather_facts: true
+  become: false
+  any_errors_fatal: false
+  ignore_unreachable: true
+  roles:
+    - role: security
+      tags: [security]

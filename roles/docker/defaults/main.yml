@@ -1,0 +1,8 @@
+---
+# Docker role is SAFE by default: it reports/plans only.
+# Set docker_install_enabled=true explicitly per host/group after review.
+docker_install_enabled: false
+docker_packages:
+  - docker.io
+docker_service_name: docker
+docker_manage_service: false

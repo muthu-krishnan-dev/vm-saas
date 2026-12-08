@@ -1,0 +1,6 @@
+---
+galaxy_info:
+  role_name: diagnostics
+  description: Read-only diagnostics for InstaBox fleet
+  min_ansible_version: "2.15"
+dependencies: []

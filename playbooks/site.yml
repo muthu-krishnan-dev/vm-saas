@@ -1,0 +1,7 @@
+---
+# Site playbook: safe, idempotent baseline + diagnostics + audits.
+# Destructive actions are disabled by default.
+- import_playbook: bootstrap.yml
+- import_playbook: diagnostics.yml
+- import_playbook: security.yml
+- import_playbook: docker.yml

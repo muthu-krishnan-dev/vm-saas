@@ -1,0 +1,5 @@
+---
+diagnostics_collect_docker: true
+diagnostics_collect_disk: true
+diagnostics_collect_network: true
+diagnostics_report_path: /data/home/infra-management/logs

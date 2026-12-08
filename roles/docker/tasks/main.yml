@@ -1,0 +1,51 @@
+---
+- name: Check Docker binary
+  ansible.builtin.command: docker --version
+  register: docker_version_check
+  changed_when: false
+  failed_when: false
+  tags: [docker, docker_check]
+
+- name: Check Docker service
+  ansible.builtin.command: systemctl is-active docker
+  register: docker_service_check
+  changed_when: false
+  failed_when: false
+  when: ansible_facts.service_mgr | default('') == 'systemd'
+  tags: [docker, docker_check]
+
+- name: Report Docker status
+  ansible.builtin.debug:
+    msg:
+      host: "{{ inventory_hostname }}"
+      docker_installed: "{{ docker_version_check.rc == 0 }}"
+      docker_version: "{{ docker_version_check.stdout | default('not installed') }}"
+      docker_service: "{{ docker_service_check.stdout | default('n/a') }}"
+      docker_install_enabled: "{{ docker_install_enabled }}"
+  tags: [docker, docker_check]
+
+- name: Docker install plan (no changes unless explicitly enabled)
+  ansible.builtin.debug:
+    msg:
+      - "Docker install is DISABLED by default (docker_install_enabled=false)."
+      - "To install on a specific host/group, set docker_install_enabled=true after review."
+      - "Planned packages: {{ docker_packages }}"
+  when: not (docker_install_enabled | bool)
+  tags: [docker, docker_plan]
+
+- name: Install Docker packages (explicit opt-in only)
+  ansible.builtin.package:
+    name: "{{ docker_packages }}"
+    state: present
+  when: docker_install_enabled | bool
+  tags: [docker, docker_install]
+
+- name: Ensure Docker service state (explicit opt-in only)
+  ansible.builtin.service:
+    name: "{{ docker_service_name }}"
+    state: started
+    enabled: true
+  when:
+    - docker_install_enabled | bool
+    - docker_manage_service | bool
+  tags: [docker, docker_service]
