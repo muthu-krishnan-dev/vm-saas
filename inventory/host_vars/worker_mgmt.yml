@@ -1,0 +1,4 @@
+---
+# Control node (this machine). Confirmed.
+server_role: control-plane
+notes: "Ansible control node; manages fleet. Local connection."

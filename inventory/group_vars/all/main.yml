@@ -1,0 +1,27 @@
+---
+# Non-secret defaults for every host.
+project_name: infra-management
+project_root: /data/home/infra-management
+
+instabox_api_url: https://api.instabox.sh
+instabox_api_key_file: /data/home/.config/instabox/all.key
+
+automation_user: automation
+automation_key_path: /data/home/infra-management/secrets/ssh/automation_ed25519
+
+# Connection behavior (InstaBox VMs may be idle-paused; SSH can wake them).
+ansible_python_interpreter: /usr/bin/python3
+ansible_ssh_common_args: >-
+  -o IdentitiesOnly=yes
+  -o StrictHostKeyChecking=accept-new
+  -o UserKnownHostsFile=/data/home/infra-management/secrets/ssh/known_hosts
+  -o ConnectTimeout=20
+  -o ConnectionAttempts=3
+  -o ServerAliveInterval=15
+  -o ServerAliveCountMax=3
+
+# Safety defaults
+managed_by_ansible: true
+confirm_destructive_actions: false
+docker_install_enabled: false
+security_apply_changes: false

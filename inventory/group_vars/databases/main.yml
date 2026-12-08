@@ -1,0 +1,6 @@
+---
+# Database tier defaults (actual responsibilities to be confirmed).
+server_tier: database
+ansible_user: automation
+ansible_port: 22
+instabox_state_policy: wake-on-demand

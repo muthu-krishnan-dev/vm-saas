@@ -1,0 +1,5 @@
+---
+# Placeholder peer. Confirm actual role/ID/access before mutating.
+server_role: database
+role_confirmed: false
+notes: "Static placeholder; unreachable until ID/key/cert/bootstrap confirmed."

@@ -29,3 +29,5 @@ __pycache__/
 .DS_Store
 *.swp
 *.swo
+inventory/group_vars/all/vault.yml
+!inventory/group_vars/all/vault.example.yml

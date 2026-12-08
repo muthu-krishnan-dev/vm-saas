@@ -1,0 +1,4 @@
+---
+# Management/control-plane host defaults.
+ansible_connection: local
+server_tier: management

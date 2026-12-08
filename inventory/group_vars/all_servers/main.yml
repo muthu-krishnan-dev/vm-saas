@@ -1,0 +1,3 @@
+---
+# Applies to all fleet servers (logical group).
+fleet_name: instabox-five
