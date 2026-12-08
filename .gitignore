@@ -1,0 +1,31 @@
+# Secrets / credentials (never commit)
+secrets/
+!secrets/.gitkeep
+*.key
+*.pem
+*.pub
+id_*
+known_hosts
+.vault_pass*
+vault-pass
+.env
+.env.*
+
+# Ansible runtime
+logs/*
+!logs/.gitkeep
+state/*
+!state/.gitkeep
+*.retry
+.cache/
+tmp/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# OS/editor
+.DS_Store
+*.swp
+*.swo
