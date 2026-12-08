@@ -1,0 +1,72 @@
+---
+# Declarative lifecycle policy for the InstaBox fleet.
+#
+# scripts/lifecycle.py reads this, the live API state and a local ledger
+# (state/ledger.json), then prints a plan (default) or performs actions (--apply).
+# Ansible still does the real work; this only decides *when* a VM should be awake.
+#
+# Policy types:
+#   MANUAL     never auto wake/sleep; report only (default, safest)
+#   ALWAYS_ON  keep awake when possible, but proactively suspend BEFORE the
+#              provider max-run pause so the cooldown is avoided; honours min sleep
+#   SCHEDULED  awake only inside schedule windows (UTC unless tz is set)
+#   ON_DEMAND  awake only while a lease is held or a dependent VM needs it
+#   ROTATIONAL not implemented yet (reported and treated as ON_DEMAND)
+#
+# sleep_action            suspend (preserves processes/memory) or stop (clean)
+# session_limit_minutes   provider cap for this VM (free tier: 480)
+# safety_margin_minutes   sleep this long before the cap to avoid max-run cooldown
+# minimum_sleep_minutes   never auto-wake sooner than this after a sleep
+# auto_wake / auto_sleep  per-VM switches (MANUAL ignores them)
+# respect_cooldown        never fight a provider cooldown (default true)
+# dependencies            names/ids that must stay awake while this VM runs
+#
+# This file is safe by default: every VM is MANUAL, so nothing is started or
+# stopped until you opt in per VM.
+version: 1
+
+defaults:
+  policy: MANUAL
+  priority: 100
+  session_limit_minutes: 480
+  safety_margin_minutes: 30
+  minimum_sleep_minutes: 30
+  sleep_action: suspend
+  respect_cooldown: true
+  auto_wake: true
+  auto_sleep: true
+  dependencies: []
+
+vms:
+  linux-workspace:
+    policy: MANUAL          # controller: never auto-managed
+  instabox-quick-forest-3791:
+    policy: MANUAL
+  instabox-brave-galaxy-1363:
+    policy: MANUAL
+  instabox-sleepy-crane-7940:
+    policy: MANUAL
+  instabox-warm-brook-3886:
+    policy: MANUAL
+
+# Opt-in examples (edit values, then `make plan` before `make apply`):
+#
+#  instabox-quick-forest-3791:      # core web tier
+#    policy: ALWAYS_ON
+#    priority: 10
+#    session_limit_minutes: 480
+#    safety_margin_minutes: 30
+#    sleep_action: suspend
+#
+#  instabox-brave-galaxy-1363:      # app VM, only while deployed to
+#    policy: ON_DEMAND
+#    minimum_sleep_minutes: 45
+#    dependencies: [instabox-sleepy-crane-7940]
+#
+#  instabox-sleepy-crane-7940:      # database
+#    policy: ON_DEMAND
+#    sleep_action: suspend
+#
+#  instabox-warm-brook-3886:        # dev box, weekdays
+#    policy: SCHEDULED
+#    schedule: {days: [mon, tue, wed, thu, fri], start: "09:00", end: "18:00", tz: "UTC"}
