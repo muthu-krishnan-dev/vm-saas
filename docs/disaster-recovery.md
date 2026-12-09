@@ -49,7 +49,9 @@ ansible-playbook -i inventory/hosts.yml playbooks/diagnostics.yml
 No plaintext is sent to Neon. Neon stores only ciphertext (`BYTEA`), hashes, and metadata in schema `infra_secrets`.
 
 ### Local prerequisites (not in git)
-- `secrets/neon.env` (0600) — contains `NEON_DATABASE_URL` (rotate if exposed).
+- `secrets/neon.env` (0600) — contains the least-privilege `NEON_DATABASE_URL` for backup/restore.
+- `secrets/neon-owner.env` (0600) — break-glass owner credential; not copied to standby runners.
+- `secrets/neon-lease.env` (0600) — least-privilege lease credential for distributed execution.
 - `secrets/age/recipients.txt` — public recipients only.
 - Age private identities (offline, separate locations): primary + offline-recovery. **Never store identities in Neon/git.**
 
@@ -57,7 +59,7 @@ No plaintext is sent to Neon. Neon stores only ciphertext (`BYTEA`), hashes, and
 ```bash
 cd /data/home/infra-management
 set -a && source secrets/neon.env && set +a
-PYTHONPATH=/tmp/pydeps python3 scripts/secret_backup.py --label infra-secrets-$(date -u +%Y%m%dT%H%M%SZ) --git-commit "$(git rev-parse --short HEAD)"
+python3 scripts/secret_backup.py --label infra-secrets-$(date -u +%Y%m%dT%H%M%SZ) --git-commit "$(git rev-parse --short HEAD)"
 ```
 Outputs an encrypted offline export: `state/secret-exports/<label>.tar.age` (ignored by git). Copy this export off-controller.
 
@@ -69,11 +71,12 @@ Outputs an encrypted offline export: `state/secret-exports/<label>.tar.age` (ign
 
 ### Rotation
 - Add new recipient, re-run backup (new version rows + new snapshot), keep old versions.
-- Rotate Neon DB credential if exposed; store new credential only in local `secrets/neon.env`/secret manager.
+- Routine backup/restore uses `infra_secrets_runtime` (`secrets/neon.env`), not the owner.
+- The former exposed owner credential was rotated; the new owner credential is break-glass only in `secrets/neon-owner.env`.
 - Rotate SSH/vault secrets via normal change process, then create a new backup snapshot.
 
 ### Recovery scenarios
 - Controller lost: Git clone + offline export + age identity.
 - Neon unavailable: offline export + age identity.
-- One age identity lost: other recipient identity can decrypt.
+- One age identity lost: other recipient identity can decrypt; current recipients file contains 2 recipients.
 - Neon credential lost: reset in Neon console; do not store in DB/Git.
