@@ -21,7 +21,7 @@ This is **not** automatic failover (no health election, no background heartbeat,
 
 ## What differs
 - A is the current primary; B is the manually activated standby.
-- Recovery artifacts: A has the primary and offline-recovery Age identities, `secrets/age/recipients.txt`, runtime/owner/lease Neon env files, and the encrypted export. B has only the primary Age identity and the least-privilege runtime/lease env files; the offline-recovery identity is intentionally not on B.
+- Recovery artifacts: A has the primary and offline-recovery Age identities, `secrets/age/recipients.txt`, runtime/owner/lease Neon env files, and the encrypted export. B has only the primary Age identity and the least-privilege runtime/lease env files; the offline-recovery identity is intentionally not on B. An encrypted off-host copy is stored in private repo `muthu-krishnan-dev/vm-saas-recovery`.
 - Dynamic inventory: default `./inventory/instabox_dynamic.py` requires an Instabox-scoped API credential. A's ambient credential sees only 1 machine; B has no dynamic credential yet. **Static inventory works on both** (`-i inventory/hosts.yml`).
 - Logs/state are local per runner (`logs/`, `state/` gitignored).
 

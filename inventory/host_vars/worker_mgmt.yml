@@ -1,4 +1,7 @@
 ---
+ansible_project_path: /data/home/infra-management
+ansible_project_repo: https://github.com/muthu-krishnan-dev/vm-saas.git
+ansible_runner_lock_backend: postgres_lease
 # Control node (this machine). Confirmed.
 server_role: control-plane
 role_confirmed: true

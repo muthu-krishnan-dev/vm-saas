@@ -5,6 +5,8 @@
 
 **Not done:** no infrastructure modified, no packages installed, no secrets exposed.
 
+> **Phase 5.1 update (2026-12-09):** See `docs/operations/two-runner-architecture.md` and `docs/operations/execution-leases.md`. A distributed fenced execution lease now exists in `infra_control`; Runner B is installed at `/opt/infra-management`; the exposed owner credential was rotated; an encrypted off-host recovery copy exists in private GitHub repo `muthu-krishnan-dev/vm-saas-recovery`. Automatic failover, health election, and dynamic inventory for B remain out of scope/blocked.
+
 ---
 
 ## 1) Requirement Classification

@@ -2,7 +2,7 @@
 
 ## Backups (required)
 - Git remote (GitHub/GitLab/private) for this repo. Repo must be pushable from laptop/alternate runner.
-- Encrypted secret backup outside InstaBox: `vault-pass` (or rekey), SSH private key(s), provider API keys, known_hosts policy.
+- Encrypted secret backup outside InstaBox and outside Neon: `vault-pass` (or rekey), SSH private key(s), provider API keys, known_hosts policy. Current off-host copy is in private repo `muthu-krishnan-dev/vm-saas-recovery`; Age identities remain in separate offline custody.
 - Export inventory facts/log snapshots when needed (`logs/` not authoritative).
 
 ## If Ansible controller (worker_mgmt) offline
@@ -12,7 +12,7 @@
 
 ## If controller permanently lost
 1. Clone repo from Git remote to laptop/WSL or replacement VM.
-2. Restore secrets into `secrets/` with correct permissions (0600).
+2. Restore secrets from private repo `vm-saas-recovery` (or another approved off-host copy) into `secrets/` with correct permissions (0600).
 3. Use `inventory/hosts.yml` static fallback.
 4. Run `ansible -i inventory/hosts.yml all_servers -m ping`.
 5. Resume operations; designate new runner/controller via host vars.
@@ -61,7 +61,7 @@ cd /data/home/infra-management
 set -a && source secrets/neon.env && set +a
 python3 scripts/secret_backup.py --label infra-secrets-$(date -u +%Y%m%dT%H%M%SZ) --git-commit "$(git rev-parse --short HEAD)"
 ```
-Outputs an encrypted offline export: `state/secret-exports/<label>.tar.age` (ignored by git). Copy this export off-controller.
+Outputs an encrypted offline export: `state/secret-exports/<label>.tar.age` (ignored by git). Copy this export off-controller; the current external copy is in private repo `muthu-krishnan-dev/vm-saas-recovery`.
 
 ### Restore (outline)
 1. Recover offline export (`*.tar.age`) or read ciphertext from Neon `infra_secrets` (requires DB credential).

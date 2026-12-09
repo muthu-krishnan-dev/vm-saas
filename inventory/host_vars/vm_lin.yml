@@ -1,4 +1,7 @@
 ---
+ansible_project_path: /opt/infra-management
+ansible_project_repo: https://github.com/muthu-krishnan-dev/vm-saas.git
+ansible_runner_lock_backend: postgres_lease
 server_role: compute
 role_confirmed: false
 node:

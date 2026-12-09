@@ -5,8 +5,8 @@ Recover an Ansible runner without depending on the original `worker_mgmt` VM.
 
 ## Inputs required (independent of worker_mgmt)
 - Git repo: `https://github.com/muthu-krishnan-dev/vm-saas.git` (commit/branch approved by operator).
-- Encrypted offline export: `state/secret-exports/<label>.tar.age` (copied off-controller).
-- Age identity file (primary or offline-recovery), stored off-controller.
+- Encrypted offline export: `state/secret-exports/<label>.tar.age`; current off-host copy is in private repo `muthu-krishnan-dev/vm-saas-recovery`.
+- Age identity file (primary or offline-recovery), stored off-controller; never in the recovery repo.
 - Least-privilege runtime credential: `secrets/neon.env` for Neon restore.
 - Least-privilege lease credential: `secrets/neon-lease.env` for distributed jobs.
 - Instabox-scoped org Secret `INSTABOX_API_KEY` (if dynamic inventory is required; never copy or print keys).
