@@ -1,0 +1,27 @@
+---
+- name: Preflight validation (read-only)
+  hosts: "{{ target_hosts | default('compute_nodes') }}"
+  gather_facts: true
+  any_errors_fatal: false
+  ignore_unreachable: true
+  tasks:
+    - name: Assert basic node metadata exists
+      ansible.builtin.assert:
+        that:
+          - node is defined
+          - node.resources is defined
+          - node.labels is defined
+      tags: [preflight]
+
+    - name: Report node readiness
+      ansible.builtin.debug:
+        msg:
+          host: "{{ inventory_hostname }}"
+          enabled: "{{ node.enabled | default(true) }}"
+          maintenance: "{{ node.maintenance | default(false) }}"
+          workload_eligible: "{{ node.workload_eligible | default(true) }}"
+          ansible_runner_eligible: "{{ node.ansible_runner_eligible | default(false) }}"
+          runtimes: "{{ node.runtimes | default([]) }}"
+          os: "{{ ansible_facts.distribution | default('unknown') }} {{ ansible_facts.distribution_version | default('') }}"
+          python: "{{ ansible_facts.python_version | default('unknown') }}"
+      tags: [preflight]

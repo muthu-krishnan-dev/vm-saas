@@ -1,0 +1,35 @@
+---
+# Bootstrap an Ansible runner (safe, no secrets written). Requires approval before use.
+- name: Bootstrap Ansible runner prerequisites
+  hosts: "{{ target_hosts | default('ansible_runners') }}"
+  gather_facts: true
+  become: true
+  serial: 1
+  any_errors_fatal: false
+  ignore_unreachable: true
+  vars:
+    runner_packages: [git, python3, python3-venv, python3-pip, jq, openssh-client]
+    runner_install_packages: false
+  tasks:
+    - name: Check Ansible installed
+      ansible.builtin.command: ansible --version
+      register: runner_ansible
+      changed_when: false
+      failed_when: false
+      tags: [runner]
+
+    - name: Report runner status
+      ansible.builtin.debug:
+        msg:
+          host: "{{ inventory_hostname }}"
+          ansible_installed: "{{ runner_ansible.rc == 0 }}"
+          ansible_version: "{{ (runner_ansible.stdout_lines | default(['none']))[0] }}"
+          install_packages_requested: "{{ runner_install_packages }}"
+      tags: [runner]
+
+    - name: Optionally install runner packages (explicit opt-in)
+      ansible.builtin.package:
+        name: "{{ runner_packages }}"
+        state: present
+      when: runner_install_packages | bool
+      tags: [runner, packages]

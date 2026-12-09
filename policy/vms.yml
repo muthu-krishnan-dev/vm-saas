@@ -70,3 +70,5 @@ vms:
 #  instabox-warm-brook-3886:        # dev box, weekdays
 #    policy: SCHEDULED
 #    schedule: {days: [mon, tue, wed, thu, fri], start: "09:00", end: "18:00", tz: "UTC"}
+  instabox-vm-lin:
+    policy: MANUAL
