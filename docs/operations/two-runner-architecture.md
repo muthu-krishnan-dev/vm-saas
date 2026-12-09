@@ -22,7 +22,7 @@ This is **not** automatic failover (no health election, no background heartbeat,
 ## What differs
 - A is the current primary; B is the manually activated standby.
 - Recovery artifacts: A has the primary and offline-recovery Age identities, `secrets/age/recipients.txt`, runtime/owner/lease Neon env files, and the encrypted export. B has only the primary Age identity and the least-privilege runtime/lease env files; the offline-recovery identity is intentionally not on B. An encrypted off-host copy is stored in private repo `muthu-krishnan-dev/vm-saas-recovery`.
-- Dynamic inventory: default `./inventory/instabox_dynamic.py` requires an Instabox-scoped API credential. A's ambient credential sees only 1 machine; B has no dynamic credential yet. **Static inventory works on both** (`-i inventory/hosts.yml`).
+- Dynamic inventory: default `./inventory/instabox_dynamic.py` requires an Instabox-scoped API credential. A's ambient credential sees only 1 machine; B has no dynamic credential yet. **Static inventory works on both** (`-i inventory/hosts.yml`). Adding a scoped key for B is a manual operator step and remains optional; the key must never be committed or printed.
 - Logs/state are local per runner (`logs/`, `state/` gitignored).
 
 ## Independent operation (validated)
@@ -64,6 +64,8 @@ python3 scripts/run_with_lease.py --scope fleet --runner-id "$(hostname)" --ttl 
 - Lease loss is detected before the next task; a remote module already in flight is not rolled back.
 - Dynamic inventory still depends on an Instabox API credential; static inventory is the verified fallback.
 - `infra_lease_runtime` can acquire/renew/release any scope; scope discipline is operational, not per-scope authorization.
+- The main `vm-saas` repo is intentionally public while B pulls without a stored GitHub credential. No tracked secrets are present; inventory naming is treated as non-secret.
+- `neon_service` remains an accepted residual risk: it has `CREATEROLE`/`CREATEDB` and `neon_superuser` membership but owns no objects; operator chose to leave it unchanged.
 
 ## Generic compute-pool compatibility
 - Inventory host_vars mark all 6 hosts `ansible_runner_eligible: true`; roles are generic (`worker_mgmt`, `applications`, `databases`, `workers`, `unassigned`) and not permanent app-role assumptions.
