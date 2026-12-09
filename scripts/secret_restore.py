@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import argparse, hashlib, json, os, subprocess, sys, tarfile, tempfile, uuid, datetime, pathlib
-import psycopg
 
 ITEMS = {
     "vault-pass": {"dest": "secrets/vault-pass", "mode": 0o600},
@@ -56,6 +55,7 @@ def main():
         url = os.environ.get(args.db_url_env)
         if not url:
             raise SystemExit(f'missing env {args.db_url_env}')
+        import psycopg
         with psycopg.connect(url) as conn:
             with conn.cursor() as cur:
                 if args.snapshot_label:
