@@ -72,7 +72,8 @@ def main():
         print(json.dumps({'dry_run': True, 'label': label, 'items': [i['name'] for i in items], 'recipients_count': len(recipients)}, indent=2))
         return
 
-    os.makedirs(args.offline_export_dir, exist_ok=True)
+    os.makedirs(args.offline_export_dir, mode=0o700, exist_ok=True)
+    os.chmod(args.offline_export_dir, 0o700)
     export_path = pathlib.Path(args.offline_export_dir) / f"{label}.tar"
     with tarfile.open(export_path, 'w') as tf:
         def add_bytes(name, data):
@@ -85,10 +86,12 @@ def main():
         for it in items:
             add_bytes(f"items/{it['name']}.age", it['ciphertext'])
             add_bytes(f"items/{it['name']}.meta.json", json.dumps({k:v for k,v in it.items() if k!='ciphertext'}).encode())
+    os.chmod(export_path, 0o600)
     # encrypt the whole tar too
     tar_cipher = age_encrypt(export_path.read_bytes(), recipients)
     export_age = export_path.with_suffix('.tar.age')
     export_age.write_bytes(tar_cipher)
+    os.chmod(export_age, 0o600)
     export_path.unlink()
 
     db_result = None
