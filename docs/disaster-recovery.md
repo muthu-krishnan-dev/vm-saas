@@ -36,3 +36,44 @@ ansible-playbook -i inventory/hosts.yml playbooks/diagnostics.yml
 - Classify: paused/unreachable/suspended/deleted/OS failure.
 - Do not delete data/containers on other nodes.
 - Mark node maintenance/unavailable; rebuild from baseline if replaced.
+
+## Secret backup (Neon + Age) — implemented
+
+### What is backed up (encrypted client-side)
+- `secrets/vault-pass`
+- `secrets/ssh/automation_ed25519`
+- `secrets/ssh/automation_ed25519.pub`
+- `secrets/ssh/known_hosts`
+- `inventory/group_vars/all/vault.yml` (already Ansible-vault encrypted; stored as encrypted backup payload too)
+
+No plaintext is sent to Neon. Neon stores only ciphertext (`BYTEA`), hashes, and metadata in schema `infra_secrets`.
+
+### Local prerequisites (not in git)
+- `secrets/neon.env` (0600) — contains `NEON_DATABASE_URL` (rotate if exposed).
+- `secrets/age/recipients.txt` — public recipients only.
+- Age private identities (offline, separate locations): primary + offline-recovery. **Never store identities in Neon/git.**
+
+### Backup command
+```bash
+cd /data/home/infra-management
+set -a && source secrets/neon.env && set +a
+PYTHONPATH=/tmp/pydeps python3 scripts/secret_backup.py --label infra-secrets-$(date -u +%Y%m%dT%H%M%SZ) --git-commit "$(git rev-parse --short HEAD)"
+```
+Outputs an encrypted offline export: `state/secret-exports/<label>.tar.age` (ignored by git). Copy this export off-controller.
+
+### Restore (outline)
+1. Recover offline export (`*.tar.age`) or read ciphertext from Neon `infra_secrets` (requires DB credential).
+2. Decrypt with an age private identity held off-host: `age -d -i <identity> -o <out.tar> <export.tar.age>`.
+3. Extract payload files and restore with safe perms (`0600` for keys/vault-pass, `0644` for pub/known_hosts).
+4. Validate: `ansible --version`, `ansible-playbook playbooks/ping.yml --limit local_machine --check` (or approved equivalent).
+
+### Rotation
+- Add new recipient, re-run backup (new version rows + new snapshot), keep old versions.
+- Rotate Neon DB credential if exposed; store new credential only in local `secrets/neon.env`/secret manager.
+- Rotate SSH/vault secrets via normal change process, then create a new backup snapshot.
+
+### Recovery scenarios
+- Controller lost: Git clone + offline export + age identity.
+- Neon unavailable: offline export + age identity.
+- One age identity lost: other recipient identity can decrypt.
+- Neon credential lost: reset in Neon console; do not store in DB/Git.
