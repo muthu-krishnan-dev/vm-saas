@@ -2,7 +2,7 @@
 # Read-only fleet report. Uses each host's own API key for `instabox get`
 # (never wakes anything) and checks that a gateway certificate exists.
 set -uo pipefail
-cd /data/home/infra-management || exit 1
+cd "$(dirname "$0")/.." || exit 1
 
 mapfile -t ROWS < <(
   python3 inventory/instabox_dynamic.py --list 2>/dev/null \

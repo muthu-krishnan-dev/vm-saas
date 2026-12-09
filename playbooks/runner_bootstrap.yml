@@ -8,12 +8,22 @@
   any_errors_fatal: false
   ignore_unreachable: true
   vars:
-    runner_packages: [git, python3, python3-venv, python3-pip, jq, openssh-client]
+    runner_packages: [git, python3, python3-venv, python3-pip, jq, openssh-client, age]
     runner_install_packages: false
+    runner_bootstrap_dir: /opt/infra-management
+    runner_repo_url: ""
+    runner_repo_version: main
   tasks:
     - name: Check Ansible installed
       ansible.builtin.command: ansible --version
       register: runner_ansible
+      changed_when: false
+      failed_when: false
+      tags: [runner]
+
+    - name: Check age installed
+      ansible.builtin.command: age --version
+      register: runner_age
       changed_when: false
       failed_when: false
       tags: [runner]
@@ -24,7 +34,9 @@
           host: "{{ inventory_hostname }}"
           ansible_installed: "{{ runner_ansible.rc == 0 }}"
           ansible_version: "{{ (runner_ansible.stdout_lines | default(['none']))[0] }}"
+          age_installed: "{{ runner_age.rc == 0 }}"
           install_packages_requested: "{{ runner_install_packages }}"
+          bootstrap_dir: "{{ runner_bootstrap_dir }}"
       tags: [runner]
 
     - name: Optionally install runner packages (explicit opt-in)
@@ -33,3 +45,22 @@
         state: present
       when: runner_install_packages | bool
       tags: [runner, packages]
+
+    - name: Ensure runner bootstrap dir exists (opt-in)
+      ansible.builtin.file:
+        path: "{{ runner_bootstrap_dir }}"
+        state: directory
+        mode: "0755"
+      when: runner_install_packages | bool
+      tags: [runner]
+
+    - name: Clone infra repo when URL provided (explicit opt-in; no secrets)
+      ansible.builtin.git:
+        repo: "{{ runner_repo_url }}"
+        dest: "{{ runner_bootstrap_dir }}"
+        version: "{{ runner_repo_version }}"
+        update: false
+      when:
+        - runner_install_packages | bool
+        - runner_repo_url | length > 0
+      tags: [runner, repo]

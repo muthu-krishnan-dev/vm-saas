@@ -21,7 +21,7 @@
 
     - name: Record full facts snapshot on the controller
       ansible.builtin.copy:
-        dest: "{{ project_root | default('/data/home/infra-management') }}/logs/facts-{{ inventory_hostname }}.json"
+        dest: "{{ (project_root | default(playbook_dir ~ '/..')) }}/logs/facts-{{ inventory_hostname }}.json"
         content: "{{ ansible_facts | to_nice_json }}"
         mode: "0644"
       delegate_to: localhost

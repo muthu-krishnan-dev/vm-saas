@@ -16,7 +16,7 @@
 #   IBX_WAKE_POLL=5            seconds between state polls
 #   DRY_RUN=1                  print planned actions, change nothing
 set -uo pipefail
-cd /data/home/infra-management || exit 1
+cd "$(dirname "$0")/.." || exit 1
 
 [ "${IBX_WAKE_MODE:-auto}" = "off" ] && { echo "ensure-running: disabled (IBX_WAKE_MODE=off)"; exit 0; }
 DRY_RUN="${DRY_RUN:-0}"

@@ -3,7 +3,7 @@
 # routing each call through the key file that owns that host.
 # Read-only with respect to sandbox lifecycle: it only mints/refreshes certs.
 set -uo pipefail
-cd /data/home/infra-management || exit 1
+cd "$(dirname "$0")/.." || exit 1
 
 mapfile -t ROWS < <(
   python3 inventory/instabox_dynamic.py --list 2>/dev/null \

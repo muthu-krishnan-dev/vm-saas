@@ -39,9 +39,10 @@ from pathlib import Path
 SELF_MD = Path("/data/home/MACHINE.md")
 SSH_DIR = os.path.expanduser("~/.config/instabox/ssh")
 ID_KEY = os.path.join(SSH_DIR, "id_ed25519")
-KNOWN_HOSTS = "/data/home/infra-management/secrets/ssh/known_hosts"
+_ROOT = Path(__file__).resolve().parent.parent
+KNOWN_HOSTS = str(Path(os.environ.get("IBX_KNOWN_HOSTS", _ROOT / "secrets/ssh/known_hosts")))
 KEY_ENV = "INSTABOX_API_KEY"
-KEY_DIR = Path(os.environ.get("IBX_KEY_DIR", "/data/home/infra-management/secrets/instabox"))
+KEY_DIR = Path(os.environ.get("IBX_KEY_DIR", _ROOT / "secrets/instabox"))
 
 
 def controller_info():
