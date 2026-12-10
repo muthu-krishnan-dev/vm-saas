@@ -1,0 +1,4 @@
+---
+# Local runtime hosts added by scripts/add_ssh_host.py.
+all:
+  children: {}

@@ -1,0 +1,1030 @@
+#!/usr/bin/env python3
+"""Unified infrastructure administration CLI."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import add_ssh_host
+import fleet_monitor as monitor
+import infra_inventory as inventory
+import infra_registry as registry
+
+
+def parse_pairs(items: list[str] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in items or []:
+        if "=" in item:
+            key, value = item.split("=", 1)
+        else:
+            key, value = item, "true"
+        key = key.strip()
+        if not key:
+            raise registry.RegistryError(f"empty key in {item!r}")
+        out[key] = value.strip()
+    return out
+
+
+def key_ref(path: str | None) -> str | None:
+    if not path:
+        return None
+    resolved = Path(path).expanduser().resolve()
+    try:
+        return str(resolved.relative_to(ROOT))
+    except ValueError:
+        return str(resolved)
+
+
+def infer_provider(host: str | None) -> str:
+    return "INSTABOX" if host == "ssh.instabox.sh" else "SSH"
+
+
+def connection_from_args(args, default_connection: str = "ssh") -> dict:
+    parsed = None
+    if getattr(args, "ssh_command", None):
+        parsed = add_ssh_host.parse_ssh(args.ssh_command)
+    host = getattr(args, "ansible_host", None) or (parsed or {}).get("host")
+    user = getattr(args, "ansible_user", None) or (parsed or {}).get("user")
+    port = getattr(args, "ansible_port", None) or (parsed or {}).get("port") or 22
+    connection_type = getattr(args, "ansible_connection", None) or default_connection
+    if not host:
+        raise registry.RegistryError("missing ansible host; use --ssh-command or --ansible-host")
+    if not user:
+        if connection_type == "local":
+            user = "local"
+        else:
+            raise registry.RegistryError("missing ansible user; use --ssh-command or --ansible-user")
+    ref = key_ref(getattr(args, "private_key_ref", None) or (parsed or {}).get("key"))
+    if not ref and connection_type != "local":
+        ref = "secrets/ssh/automation_ed25519"
+    values = {
+        "ansibleConnection": connection_type,
+        "ansibleHost": host,
+        "ansiblePort": int(port),
+        "ansibleUser": user,
+        "privateKeyRef": ref,
+        "knownHostsRef": getattr(args, "known_hosts_ref", None) or "secrets/ssh/known_hosts",
+        "hostKeyPolicy": getattr(args, "host_key_policy", None) or "accept-new",
+        "extraVars": parse_pairs(getattr(args, "extra_var", None)),
+    }
+    return {k: v for k, v in values.items() if v is not None}
+
+
+def add_common_db(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--schema", default=registry.DEFAULT_SCHEMA,
+                        help=f"Registry schema (default: {registry.DEFAULT_SCHEMA})")
+    parser.add_argument("--db-url-env", default=registry.DEFAULT_DB_URL_ENV,
+                        help=f"Environment variable holding the database URL (default: {registry.DEFAULT_DB_URL_ENV})")
+
+
+def add_output_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--output-dir", default=str(inventory.DEFAULT_OUTPUT_DIR),
+                        help="Generated inventory directory")
+    parser.add_argument("--sync", action=argparse.BooleanOptionalAction, default=True,
+                        help="Synchronize generated inventory after the change (default: true; "
+                             "use --no-sync to defer to a later inventory sync/pull)")
+    parser.add_argument("--no-validate", action="store_true", help="Skip ansible-inventory validation")
+
+
+def connect(args):
+    return registry.connect(args.db_url_env)
+
+
+def emit(value) -> None:
+    print(json.dumps(value, indent=2, sort_keys=False, default=str))
+
+
+def cmd_node_register(args) -> int:
+    connection = connection_from_args(args)
+    if args.node_id:
+        node_id = args.node_id
+    else:
+        node_id = args.name
+    host = connection.get("ansibleHost")
+    provider = args.provider or infer_provider(host)
+    labels = parse_pairs(args.label)
+    if args.label_role:
+        labels.setdefault("role", args.label_role)
+    capabilities = sorted(set(args.capability or []))
+    if "ANSIBLE_MANAGED" not in capabilities:
+        capabilities.append("ANSIBLE_MANAGED")
+    metadata = parse_pairs(args.metadata)
+    metadata.setdefault("source", "infra-cli")
+    lifecycle = "MAINTENANCE" if args.maintenance else args.lifecycle_state
+    node = {
+        "nodeId": node_id,
+        "displayName": args.display_name or node_id,
+        "provider": provider,
+        "region": args.region,
+        "environment": args.environment,
+        "enabled": args.enabled,
+        "schedulingEligible": args.scheduling_eligible,
+        "maintenanceMode": args.maintenance,
+        "controllerEligible": args.controller_eligible,
+        "runtime": args.runtime,
+        "lifecycleState": lifecycle,
+        "resources": {
+            "cpuCores": args.cpu_cores,
+            "memoryMb": args.memory_mb,
+            "rootDiskGb": args.root_disk_gb,
+            "dataDiskGb": args.data_disk_gb,
+        },
+        "labels": labels,
+        "capabilities": capabilities,
+        "connection": connection,
+        "metadata": metadata,
+    }
+    with connect(args) as conn:
+        result = registry.register_node(conn, args.schema, node, update_existing=args.update,
+                                        restore_deleted=True)
+        if args.sync:
+            result["inventory"] = inventory.sync_inventory(
+                conn, args.schema, args.output_dir, source="node-register",
+                note=f"registered {node_id}", validate=not args.no_validate,
+            )
+    emit(result)
+    return 0
+
+
+def cmd_node_update(args) -> int:
+    patch = {}
+    for attr, key in (
+        ("display_name", "displayName"), ("provider", "provider"), ("region", "region"),
+        ("environment", "environment"), ("runtime", "runtime"),
+        ("lifecycle_state", "lifecycleState"),
+    ):
+        value = getattr(args, attr, None)
+        if value is not None:
+            patch[key] = value
+    for flag, key in (
+        ("enabled", "enabled"), ("scheduling_eligible", "schedulingEligible"),
+        ("maintenance_mode", "maintenanceMode"), ("controller_eligible", "controllerEligible"),
+    ):
+        value = getattr(args, flag, None)
+        if value is not None:
+            patch[key] = value
+    resources = {}
+    for attr, key in (("cpu_cores", "cpuCores"), ("memory_mb", "memoryMb"),
+                      ("root_disk_gb", "rootDiskGb"), ("data_disk_gb", "dataDiskGb")):
+        value = getattr(args, attr, None)
+        if value is not None:
+            resources[key] = value
+    if resources:
+        patch["resources"] = resources
+    if args.metadata:
+        with connect(args) as conn:
+            existing = registry.get_node(conn, args.schema, args.node_id)
+            if not existing:
+                raise registry.RegistryError(f"node not found: {args.node_id}")
+            metadata = dict(existing.get("metadata") or {})
+            metadata.update(parse_pairs(args.metadata))
+        patch["metadata"] = metadata
+    if args.connection_change:
+        patch["connection"] = connection_from_args(args)
+    if args.label and args.replace_labels:
+        patch["labels"] = parse_pairs(args.label)
+    if args.capability:
+        patch["capabilities"] = list(parse_pairs(args.capability))
+    if not patch and not args.label:
+        raise registry.RegistryError("no update fields supplied")
+    with connect(args) as conn:
+        if patch:
+            result = registry.update_node(conn, args.schema, args.node_id, patch)
+        else:
+            result = registry.get_node(conn, args.schema, args.node_id)
+            if not result:
+                raise registry.RegistryError(f"node not found: {args.node_id}")
+        if args.label and not args.replace_labels:
+            result = registry.set_labels(conn, args.schema, args.node_id, parse_pairs(args.label), merge=True)
+        if args.sync:
+            result["inventory"] = inventory.sync_inventory(
+                conn, args.schema, args.output_dir, source="node-update",
+                note=f"updated {args.node_id}", validate=not args.no_validate,
+            )
+    emit(result)
+    return 0
+
+
+def cmd_node_list(args) -> int:
+    enabled = None
+    if args.enabled:
+        enabled = True
+    if args.disabled:
+        enabled = False
+    with connect(args) as conn:
+        nodes = registry.list_nodes(
+            conn, args.schema, include_deleted=args.include_deleted,
+            enabled=enabled, environment=args.environment, runtime=args.runtime,
+        )
+    emit({"ok": True, "count": len(nodes), "nodes": nodes})
+    return 0
+
+
+def cmd_node_get(args) -> int:
+    with connect(args) as conn:
+        node = registry.get_node(conn, args.schema, args.node_id,
+                                 include_deleted=args.include_deleted)
+    if not node:
+        raise registry.RegistryError(f"node not found: {args.node_id}")
+    emit(node)
+    return 0
+
+
+def cmd_node_action(args, action) -> int:
+    with connect(args) as conn:
+        result = action(conn, args.schema, args.node_id)
+        if args.sync:
+            result["inventory"] = inventory.sync_inventory(
+                conn, args.schema, args.output_dir, source=f"node-{args.command.replace('-', '_')}",
+                note=f"{args.command} {args.node_id}", validate=not args.no_validate,
+            )
+    emit(result)
+    return 0
+
+
+def cmd_node_labels(args) -> int:
+    labels = parse_pairs(args.label)
+    with connect(args) as conn:
+        result = registry.set_labels(conn, args.schema, args.node_id, labels, merge=not args.replace)
+        if args.sync:
+            result["inventory"] = inventory.sync_inventory(
+                conn, args.schema, args.output_dir, source="node-labels",
+                note=f"labels {args.node_id}", validate=not args.no_validate,
+            )
+    emit(result)
+    return 0
+
+
+def cmd_node_capabilities(args) -> int:
+    with connect(args) as conn:
+        current = registry.get_node(conn, args.schema, args.node_id)
+        if not current:
+            raise registry.RegistryError(f"node not found: {args.node_id}")
+        values = set(args.capability or [])
+        if args.merge:
+            values.update(current.get("capabilities") or [])
+        else:
+            values = set(args.capability or [])
+        result = registry.set_capabilities(conn, args.schema, args.node_id, sorted(values))
+        if args.sync:
+            result["inventory"] = inventory.sync_inventory(
+                conn, args.schema, args.output_dir, source="node-capabilities",
+                note=f"capabilities {args.node_id}", validate=not args.no_validate,
+            )
+    emit(result)
+    return 0
+
+
+def cmd_node_connection(args) -> int:
+    connection = connection_from_args(args)
+    with connect(args) as conn:
+        result = registry.set_connection(conn, args.schema, args.node_id, connection)
+        if args.sync:
+            result["inventory"] = inventory.sync_inventory(
+                conn, args.schema, args.output_dir, source="node-connection",
+                note=f"connection {args.node_id}", validate=not args.no_validate,
+            )
+    emit(result)
+    return 0
+
+
+def cmd_node_import_static(args) -> int:
+    with connect(args) as conn:
+        result = inventory.import_static_inventory(
+            conn, args.schema, args.inventory, args.host_vars_dir,
+        )
+        if args.sync:
+            result["inventory"] = inventory.sync_inventory(
+                conn, args.schema, args.output_dir, source="static-import",
+                note=f"imported {result['imported']} hosts", validate=not args.no_validate,
+            )
+    emit(result)
+    return 0
+
+
+def cmd_inventory_sync(args) -> int:
+    with connect(args) as conn:
+        result = inventory.sync_inventory(
+            conn, args.schema, args.output_dir, source="inventory-sync",
+            note=args.note, validate=not args.no_validate,
+        )
+    emit(result)
+    return 0
+
+
+def cmd_inventory_pull(args) -> int:
+    with connect(args) as conn:
+        result = inventory.pull_inventory(
+            conn, args.schema, args.output_dir, source="inventory-pull",
+            validate=not args.no_validate,
+        )
+    emit(result)
+    return 0
+
+
+def cmd_inventory_validate(args) -> int:
+    result = inventory.validate_inventory_files(args.output_dir, run_ansible=not args.no_ansible)
+    emit(result)
+    return 0 if result["ok"] else 2
+
+
+def cmd_inventory_diff(args) -> int:
+    with connect(args) as conn:
+        result = inventory.diff_inventory(conn, args.schema, args.output_dir)
+    emit(result)
+    return 0 if result["in_sync"] else 2
+
+
+def cmd_inventory_status(args) -> int:
+    with connect(args) as conn:
+        result = inventory.inventory_status(conn, args.schema, args.output_dir)
+    emit(result)
+    return 0 if result["in_sync"] else 2
+
+
+# --- Phase D Part 1: read-only fleet monitoring (observer only) ---
+
+def _monitor_load_env() -> None:
+    monitor.load_env_file(ROOT / "secrets" / "neon-registry.env")
+    monitor.load_env_file(ROOT / "secrets" / "neon-monitoring.env")
+
+
+def _monitor_store(args):
+    return monitor.MonitoringStore(registry.connect(args.monitor_db_url_env), args.monitor_schema)
+
+
+def _monitor_config(args) -> monitor.MonitorConfig:
+    return monitor.MonitorConfig(
+        schema=args.monitor_schema,
+        ssh_interval=getattr(args, "ssh_interval", None) or 120,
+        os_interval=getattr(args, "os_interval", None) or 300,
+        runtime_interval=getattr(args, "runtime_interval", None) or 300,
+        connect_timeout=getattr(args, "connect_timeout", None) or 10,
+        max_workers=getattr(args, "max_workers", None) or 4,
+    )
+
+
+def _registry_nodes(args) -> list[dict] | None:
+    try:
+        with connect(args) as conn:
+            return registry.list_nodes(conn, args.schema, include_deleted=False)
+    except Exception:
+        return None
+
+
+def _merged_latest(args, store) -> tuple[list[dict], bool]:
+    import datetime as dt
+    cfg = _monitor_config(args)
+    now = dt.datetime.now(dt.timezone.utc)
+    latest = store.fetch_latest()
+    nodes = _registry_nodes(args)
+    rows: list[dict] = []
+    reg_ids = set()
+    for node in nodes or []:
+        reg_ids.add(node["nodeId"])
+        row = dict(latest.get(node["nodeId"]) or {})
+        row.setdefault("node_id", node["nodeId"])
+        row["registryLifecycleState"] = node.get("lifecycleState")
+        row["enabled"] = node.get("enabled")
+        rows.append(monitor.with_staleness(row, now, cfg) if row.get("observed_at") else
+                    {**row, "health_state": None, "displayHealth": "UNKNOWN", "stale": True, "neverObserved": True})
+    for nid, row in latest.items():
+        if nid not in reg_ids:
+            rows.append(monitor.with_staleness(dict(row), now, cfg))
+    return rows, nodes is not None
+
+
+def cmd_monitor_status(args) -> int:
+    _monitor_load_env()
+    store = _monitor_store(args)
+    try:
+        rows, registry_ok = _merged_latest(args, store)
+    finally:
+        store.conn.close()
+    import datetime as dt
+    counts: dict[str, int] = {}
+    for r in rows:
+        counts[r.get("displayHealth") or "UNKNOWN"] = counts.get(r.get("displayHealth") or "UNKNOWN", 0) + 1
+    emit({
+        "ok": True, "schema": args.monitor_schema,
+        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+        "registry_available": registry_ok,
+        "note": "displayHealth is UNKNOWN when the latest observation is stale (never presented as healthy)",
+        "counts_by_display_health": counts,
+        "stale_count": sum(1 for r in rows if r.get("stale")),
+        "nodes": rows,
+    })
+    return 0
+
+
+def cmd_monitor_nodes(args) -> int:
+    _monitor_load_env()
+    store = _monitor_store(args)
+    try:
+        rows, registry_ok = _merged_latest(args, store)
+    finally:
+        store.conn.close()
+    emit({"ok": True, "registry_available": registry_ok, "count": len(rows), "nodes": rows})
+    return 0
+
+
+def cmd_monitor_node(args) -> int:
+    _monitor_load_env()
+    store = _monitor_store(args)
+    try:
+        latest = store.fetch_latest([args.node_id])
+        observations = store.list_observations(args.node_id, args.limit)
+    finally:
+        store.conn.close()
+    import datetime as dt
+    row = latest.get(args.node_id)
+    result = {
+        "ok": True, "nodeId": args.node_id,
+        "latest": monitor.with_staleness(dict(row), dt.datetime.now(dt.timezone.utc), _monitor_config(args)) if row else None,
+        "observations": observations,
+    }
+    nodes = _registry_nodes(args)
+    if nodes is not None:
+        result["registryNode"] = next((n for n in nodes if n["nodeId"] == args.node_id), None)
+    emit(result)
+    return 0
+
+
+def cmd_monitor_events(args) -> int:
+    _monitor_load_env()
+    store = _monitor_store(args)
+    try:
+        events = store.list_events(args.limit)
+    finally:
+        store.conn.close()
+    emit({"ok": True, "count": len(events), "events": events})
+    return 0
+
+
+def cmd_monitor_check(args) -> int:
+    import datetime as dt
+    _monitor_load_env()
+    cfg = _monitor_config(args)
+    with connect(args) as rconn:
+        node = registry.get_node(rconn, args.schema, args.node, include_deleted=True)
+    if not node:
+        raise registry.RegistryError(f"node not found: {args.node}")
+    store = _monitor_store(args)
+    try:
+        prev_map = store.fetch_latest([args.node])
+        provider_states = monitor.fetch_provider_states() if args.provider_state else {}
+        prober = monitor.SshProber(node, cfg)
+        now = dt.datetime.now(dt.timezone.utc)
+        row = monitor.evaluate_node(
+            node, prober,
+            provider_state=provider_states.get((node.get("metadata") or {}).get("instabox_id"))
+            or provider_states.get((node.get("metadata") or {}).get("instabox_name")),
+            prev=prev_map.get(args.node), config=cfg, source="manual", now=now,
+            do_os=args.os, do_runtime=args.runtime,
+        )
+        persisted = store.persist_batch([row], prev_map, cfg) if not args.no_persist else {"skipped": True}
+    finally:
+        store.conn.close()
+    probed = row["ssh_state"] not in ("skipped", "not_applicable")
+    emit({"ok": True, "nodeId": args.node, "probed": probed,
+          "note": "sleeping/disabled/maintenance nodes are never probed" if not probed else None,
+          "observation": row, "persisted": persisted})
+    return 0
+
+
+def cmd_monitor_run(args) -> int:
+    import datetime as dt
+    import random as _random
+    import time as _time
+    monitor.assert_active_controller(args.active_controller)
+    _monitor_load_env()
+    cfg = _monitor_config(args)
+    rng = _random.Random()
+    store = _monitor_store(args)
+    due: dict[str, dt.datetime] = {}
+    last_os: dict[str, dt.datetime] = {}
+    last_runtime: dict[str, dt.datetime] = {}
+    try:
+        while True:
+            now = dt.datetime.now(dt.timezone.utc)
+            with connect(args) as rconn:
+                nodes = monitor.target_nodes(
+                    registry.list_nodes(rconn, args.schema, include_deleted=False))
+            due_nodes = [n for n in nodes
+                         if due.get(n["nodeId"], now) <= now]
+            if due_nodes:
+                prev_map = store.fetch_latest([n["nodeId"] for n in due_nodes])
+                provider_states = monitor.fetch_provider_states() if args.provider_state else {}
+                # Probe concurrently (bounded by cfg.max_workers). OS/runtime
+                # observations piggyback only when their own intervals elapsed.
+                rows = monitor.run_cycle(
+                    due_nodes, prev_map, cfg,
+                    prober_factory=lambda node: monitor.SshProber(node, cfg),
+                    provider_states=provider_states, source="scheduler", now=now,
+                )
+                by_id = {n["nodeId"]: n for n in due_nodes}
+                for row in rows:
+                    if row["ssh_state"] != "ok":
+                        continue
+                    nid = row["node_id"]
+                    prober = None
+                    if (now - last_os.get(nid, now - dt.timedelta(seconds=cfg.os_interval))).total_seconds() >= cfg.os_interval:
+                        prober = prober or monitor.SshProber(by_id[nid], cfg)
+                        row["metrics"].update(monitor.parse_os_metrics(prober.collect_os_text()))
+                        last_os[nid] = now
+                    if (now - last_runtime.get(nid, now - dt.timedelta(seconds=cfg.runtime_interval))).total_seconds() >= cfg.runtime_interval:
+                        prober = prober or monitor.SshProber(by_id[nid], cfg)
+                        state, detail, version = prober.collect_runtime()
+                        row["runtime_state"] = state
+                        row["metrics"]["runtime_detail"] = detail
+                        if version:
+                            row["metrics"]["docker_server_version"] = version
+                        last_runtime[nid] = now
+                try:
+                    saved = store.persist_batch(rows, prev_map, cfg)
+                    print(f"monitor: cycle nodes={len(rows)} saved={saved}", file=sys.stderr)
+                except Exception as exc:
+                    print(f"monitor: WARNING database write failed ({exc}); cycle dropped, will retry next cycle",
+                          file=sys.stderr)
+                for row in rows:
+                    nid = row["node_id"]
+                    if row["ssh_state"] in ("skipped", "not_applicable") or row["health_state"] in (
+                            "SLEEPING", "DISABLED", "MAINTENANCE"):
+                        delay = monitor.compute_delay(cfg.excluded_interval, 0, cfg, rng)
+                    elif row["consecutive_failures"] > 0:
+                        delay = monitor.compute_delay(cfg.ssh_interval, row["consecutive_failures"], cfg, rng)
+                    else:
+                        delay = monitor.compute_delay(cfg.ssh_interval, 0, cfg, rng)
+                    due[nid] = now + dt.timedelta(seconds=delay)
+            if args.once:
+                break
+            future = [t for t in due.values() if t > now]
+            sleep_s = 5.0 if not future else max(1.0, min(30.0, (min(future) - now).total_seconds()))
+            _time.sleep(sleep_s)
+    finally:
+        store.conn.close()
+    return 0
+
+
+def add_monitor_conns(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--schema", default=registry.DEFAULT_SCHEMA)
+    parser.add_argument("--db-url-env", default=registry.DEFAULT_DB_URL_ENV)
+    parser.add_argument("--monitor-schema", default=monitor.DEFAULT_SCHEMA)
+    parser.add_argument("--monitor-db-url-env", default=monitor.DEFAULT_DB_URL_ENV)
+
+
+def add_node_selection(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("node_id")
+
+
+def add_connection_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--ssh-command", help="Parse connection facts from an ssh command without executing it")
+    parser.add_argument("--ansible-host")
+    parser.add_argument("--ansible-port", type=int)
+    parser.add_argument("--ansible-user")
+    parser.add_argument("--ansible-connection", default=None,
+                        help="Ansible connection plugin (default: ssh; use local for the controller)")
+    parser.add_argument("--private-key-ref", help="Repository-relative or absolute private key path")
+    parser.add_argument("--known-hosts-ref", default="secrets/ssh/known_hosts")
+    parser.add_argument("--host-key-policy", default="accept-new")
+    parser.add_argument("--extra-var", action="append", default=[], metavar="KEY=VALUE")
+
+
+def add_node_output(parser: argparse.ArgumentParser) -> None:
+    add_output_options(parser)
+    parser.add_argument("--schema", default=registry.DEFAULT_SCHEMA)
+    parser.add_argument("--db-url-env", default=registry.DEFAULT_DB_URL_ENV)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="infra", description="Infrastructure registry and inventory manager")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    node = sub.add_parser("node", help="Manage infrastructure nodes")
+    node_sub = node.add_subparsers(dest="node_command", required=True)
+
+    register = node_sub.add_parser("register", help="Register or update a node")
+    register.add_argument("name", help="Stable logical node name")
+    register.add_argument("--node-id", help="Stable node ID (default: name)")
+    register.add_argument("--display-name")
+    register.add_argument("--provider", help="Provider label (default inferred from ansible host)")
+    register.add_argument("--region")
+    register.add_argument("--environment", default="PERSONAL")
+    register.add_argument("--runtime", default="DOCKER")
+    register.add_argument("--lifecycle-state", default="REGISTERED")
+    register.add_argument("--label", action="append", default=[], metavar="KEY=VALUE")
+    register.add_argument("--label-role", help="Convenience label role=<value>")
+    register.add_argument("--capability", action="append", default=[])
+    register.add_argument("--metadata", action="append", default=[], metavar="KEY=VALUE")
+    register.add_argument("--controller-eligible", action="store_true")
+    register.add_argument("--scheduling-eligible", action=argparse.BooleanOptionalAction, default=True)
+    register.add_argument("--enabled", action=argparse.BooleanOptionalAction, default=True)
+    register.add_argument("--maintenance", action="store_true")
+    register.add_argument("--cpu-cores", type=int)
+    register.add_argument("--memory-mb", type=int)
+    register.add_argument("--root-disk-gb", type=float)
+    register.add_argument("--data-disk-gb", type=float)
+    register.add_argument("--update", action=argparse.BooleanOptionalAction, default=True)
+    add_connection_args(register)
+    add_node_output(register)
+    register.set_defaults(func=cmd_node_register)
+
+    update = node_sub.add_parser("update", help="Update node fields")
+    add_node_selection(update)
+    update.add_argument("--display-name")
+    update.add_argument("--provider")
+    update.add_argument("--region")
+    update.add_argument("--environment")
+    update.add_argument("--runtime")
+    update.add_argument("--lifecycle-state")
+    update.add_argument("--enabled", action=argparse.BooleanOptionalAction, default=None)
+    update.add_argument("--scheduling-eligible", action=argparse.BooleanOptionalAction, default=None)
+    update.add_argument("--maintenance-mode", action=argparse.BooleanOptionalAction, default=None)
+    update.add_argument("--controller-eligible", action=argparse.BooleanOptionalAction, default=None)
+    update.add_argument("--cpu-cores", type=int)
+    update.add_argument("--memory-mb", type=int)
+    update.add_argument("--root-disk-gb", type=float)
+    update.add_argument("--data-disk-gb", type=float)
+    update.add_argument("--label", action="append", default=[], metavar="KEY=VALUE")
+    update.add_argument("--replace-labels", action="store_true")
+    update.add_argument("--capability", action="append", default=[])
+    update.add_argument("--metadata", action="append", default=[], metavar="KEY=VALUE")
+    update.add_argument("--connection-change", action="store_true",
+                        help="Apply connection arguments as a connection update")
+    add_connection_args(update)
+    add_node_output(update)
+    update.set_defaults(func=cmd_node_update)
+
+    listing = node_sub.add_parser("list", help="List nodes")
+    listing.add_argument("--include-deleted", action="store_true")
+    listing.add_argument("--enabled", action="store_true")
+    listing.add_argument("--disabled", action="store_true")
+    listing.add_argument("--environment")
+    listing.add_argument("--runtime")
+    listing.add_argument("--schema", default=registry.DEFAULT_SCHEMA)
+    listing.add_argument("--db-url-env", default=registry.DEFAULT_DB_URL_ENV)
+    listing.set_defaults(func=cmd_node_list)
+
+    get = node_sub.add_parser("get", help="Get a node")
+    add_node_selection(get)
+    get.add_argument("--include-deleted", action="store_true")
+    get.add_argument("--schema", default=registry.DEFAULT_SCHEMA)
+    get.add_argument("--db-url-env", default=registry.DEFAULT_DB_URL_ENV)
+    get.set_defaults(func=cmd_node_get)
+
+    for name, action in (
+        ("enable", registry.enable_node), ("disable", registry.disable_node),
+        ("drain", registry.drain_node), ("undrain", registry.undrain_node),
+        ("maintenance", registry.maintenance_node), ("deregister", registry.deregister_node),
+        ("remove", registry.deregister_node),
+        ("restore", registry.restore_node),
+        ("enter-maintenance", registry.enter_maintenance),
+        ("exit-maintenance", registry.exit_maintenance),
+        ("set-available", registry.set_available),
+        ("set-busy", registry.set_busy),
+        ("set-sleeping", registry.set_sleeping),
+        ("set-suspect", registry.set_suspect),
+        ("set-unavailable", registry.set_unavailable),
+    ):
+        cmd = node_sub.add_parser(name, help=f"{name} a node")
+        add_node_selection(cmd)
+        add_node_output(cmd)
+        cmd.set_defaults(func=lambda args, action=action: cmd_node_action(args, action))
+
+    validate = node_sub.add_parser("validate", help="Validate one node")
+    add_node_selection(validate)
+    validate.add_argument("--schema", default=registry.DEFAULT_SCHEMA)
+    validate.add_argument("--db-url-env", default=registry.DEFAULT_DB_URL_ENV)
+    def validate_one(args):
+        with connect(args) as conn:
+            result = registry.validate_node(conn, args.schema, args.node_id)
+        emit(result)
+        return 0 if result["ok"] else 2
+    validate.set_defaults(func=validate_one)
+
+    delete = node_sub.add_parser("delete", help="Hard-purge a node from the registry (irreversible; prefer remove/deregister)")
+    add_node_selection(delete)
+    delete.add_argument("--confirm", required=True, metavar="NODE_ID",
+                        help="Confirmation: repeat the node ID to permanently purge it")
+    add_node_output(delete)
+    def cmd_node_delete(args):
+        if args.confirm != args.node_id:
+            raise registry.RegistryError(
+                f"--confirm {args.confirm!r} does not match node {args.node_id!r}; refusing to purge")
+        with connect(args) as conn:
+            result = registry.delete_node(conn, args.schema, args.node_id)
+            if args.sync:
+                result["inventory"] = inventory.sync_inventory(
+                    conn, args.schema, args.output_dir, source="node-delete",
+                    note=f"purged {args.node_id}", validate=not args.no_validate,
+                )
+        emit(result)
+        return 0
+    delete.set_defaults(func=cmd_node_delete)
+
+    transitions = node_sub.add_parser("transitions", help="Show valid lifecycle transitions for a node")
+    add_node_selection(transitions)
+    transitions.add_argument("--schema", default=registry.DEFAULT_SCHEMA)
+    transitions.add_argument("--db-url-env", default=registry.DEFAULT_DB_URL_ENV)
+    def show_transitions(args):
+        with connect(args) as conn:
+            node = registry.get_node(conn, args.schema, args.node_id, include_deleted=True)
+        if not node:
+            emit({"ok": False, "error": f"node not found: {args.node_id}"})
+            return 2
+        current = node.get("lifecycleState", "REGISTERED")
+        valid = registry.get_valid_transitions(current)
+        emit({"ok": True, "nodeId": args.node_id, "currentState": current, "validTransitions": valid})
+        return 0
+    transitions.set_defaults(func=show_transitions)
+
+    desired = node_sub.add_parser("desired", help="Set desired state for a node")
+    add_node_selection(desired)
+    desired.add_argument("--desired-enabled", action=argparse.BooleanOptionalAction)
+    desired.add_argument("--desired-scheduling-eligible", action=argparse.BooleanOptionalAction)
+    desired.add_argument("--desired-maintenance-mode", action=argparse.BooleanOptionalAction)
+    desired.add_argument("--desired-controller-eligible", action=argparse.BooleanOptionalAction)
+    desired.add_argument("--desired-runtime")
+    desired.add_argument("--desired-lifecycle-state")
+    desired.add_argument("--desired-cpu-cores", type=int)
+    desired.add_argument("--desired-memory-mb", type=int)
+    desired.add_argument("--desired-root-disk-gb", type=float)
+    desired.add_argument("--desired-data-disk-gb", type=float)
+    add_node_output(desired)
+    def cmd_node_desired(args):
+        desired = {}
+        for key in ["enabled", "scheduling_eligible", "maintenance_mode", "controller_eligible", "runtime", "lifecycle_state", "cpu_cores", "memory_mb", "root_disk_gb", "data_disk_gb"]:
+            cli_key = f"desired_{key}"
+            value = getattr(args, cli_key, None)
+            if value is not None:
+                desired[key] = value
+        if not desired:
+            parser.error("at least one --desired-* argument required")
+        with connect(args) as conn:
+            result = registry.set_desired_state(conn, args.schema, args.node_id, desired)
+            if args.sync:
+                result["inventory"] = inventory.sync_inventory(
+                    conn, args.schema, args.output_dir, source="node-desired",
+                    note=f"desired {args.node_id}", validate=not args.no_validate,
+                )
+        emit(result)
+        return 0
+    desired.set_defaults(func=cmd_node_desired)
+
+    clear_desired = node_sub.add_parser("clear-desired", help="Clear desired state fields for a node")
+    add_node_selection(clear_desired)
+    clear_desired.add_argument("--field", action="append", choices=sorted(registry.DESIRED_FIELDS.values()), help="Field to clear (repeatable)")
+    add_node_output(clear_desired)
+    def cmd_node_clear_desired(args):
+        with connect(args) as conn:
+            result = registry.clear_desired_state(conn, args.schema, args.node_id, args.field)
+            if args.sync:
+                result["inventory"] = inventory.sync_inventory(
+                    conn, args.schema, args.output_dir, source="node-clear-desired",
+                    note=f"clear-desired {args.node_id}", validate=not args.no_validate,
+                )
+        emit(result)
+        return 0
+    clear_desired.set_defaults(func=cmd_node_clear_desired)
+
+    apply_desired = node_sub.add_parser("apply-desired", help="Apply desired state to observed state")
+    add_node_selection(apply_desired)
+    apply_desired.add_argument("--dry-run", action="store_true")
+    add_node_output(apply_desired)
+    def cmd_node_apply_desired(args):
+        with connect(args) as conn:
+            result = registry.apply_desired_state(conn, args.schema, args.node_id, dry_run=args.dry_run)
+            if args.sync and not args.dry_run:
+                result["inventory"] = inventory.sync_inventory(
+                    conn, args.schema, args.output_dir, source="node-apply-desired",
+                    note=f"apply-desired {args.node_id}", validate=not args.no_validate,
+                )
+        emit(result)
+        return 0
+    apply_desired.set_defaults(func=cmd_node_apply_desired)
+
+    drift = node_sub.add_parser("drift", help="Show nodes with desired vs observed drift")
+    drift.add_argument("--schema", default=registry.DEFAULT_SCHEMA)
+    drift.add_argument("--db-url-env", default=registry.DEFAULT_DB_URL_ENV)
+    def cmd_node_drift(args):
+        with connect(args) as conn:
+            result = registry.get_drift_nodes(conn, args.schema)
+        emit({"ok": True, "drift": result})
+        return 0
+    drift.set_defaults(func=cmd_node_drift)
+
+    schedule = node_sub.add_parser("schedule", help="Find eligible nodes for a workload")
+    schedule.add_argument("--capability", action="append", help="Required capability")
+    schedule.add_argument("--label", action="append", help="Required label (KEY=VALUE)")
+    schedule.add_argument("--min-cpu", type=int, help="Minimum CPU cores")
+    schedule.add_argument("--min-memory-mb", type=int, help="Minimum memory in MB")
+    schedule.add_argument("--environment", help="Filter by environment")
+    schedule.add_argument("--runtime", help="Filter by runtime")
+    schedule.add_argument("--all", action="store_true", help="List all eligible nodes instead of selecting one")
+    schedule.add_argument("--strategy", choices=["best-fit", "random", "least-loaded"], default="best-fit")
+    add_node_output(schedule)
+    def cmd_node_schedule(args):
+        labels = {}
+        for item in args.label or []:
+            if "=" in item:
+                k, v = item.split("=", 1)
+                labels[k] = v
+        with connect(args) as conn:
+            if args.all:
+                result = registry.get_eligible_nodes(
+                    conn, args.schema,
+                    capabilities=args.capability,
+                    labels=labels or None,
+                    min_cpu=args.min_cpu,
+                    min_memory_mb=args.min_memory_mb,
+                    environment=args.environment,
+                    runtime=args.runtime,
+                )
+                emit({"ok": True, "eligible": result})
+            else:
+                result = registry.select_node_for_workload(
+                    conn, args.schema,
+                    capabilities=args.capability,
+                    labels=labels or None,
+                    min_cpu=args.min_cpu,
+                    min_memory_mb=args.min_memory_mb,
+                    environment=args.environment,
+                    runtime=args.runtime,
+                    strategy=args.strategy,
+                )
+                emit({"ok": True, "selected": result})
+        return 0
+    schedule.set_defaults(func=cmd_node_schedule)
+
+    policy = node_sub.add_parser("policy", help="Evaluate and apply policies to nodes")
+    policy_sub = policy.add_subparsers(dest="policy_command", required=True)
+    
+    policy_match = policy_sub.add_parser("match", help="List nodes matching a policy")
+    policy_match.add_argument("--policy-file", required=True, help="JSON file with policy definition")
+    policy_match.add_argument("--schema", default=registry.DEFAULT_SCHEMA)
+    policy_match.add_argument("--db-url-env", default=registry.DEFAULT_DB_URL_ENV)
+    policy_match.add_argument("--include-deleted", action="store_true")
+    def cmd_policy_match(args):
+        import json
+        with open(args.policy_file) as f:
+            policy_def = json.load(f)
+        with connect(args) as conn:
+            result = registry.get_nodes_matching_policy(conn, args.schema, policy_def, include_deleted=args.include_deleted)
+        emit({"ok": True, "matched": len(result), "nodes": result})
+        return 0
+    policy_match.set_defaults(func=cmd_policy_match)
+    
+    policy_apply = policy_sub.add_parser("apply", help="Apply action to nodes matching a policy")
+    policy_apply.add_argument("--policy-file", required=True, help="JSON file with policy definition")
+    policy_apply.add_argument("--action-file", required=True, help="JSON file with action definition")
+    policy_apply.add_argument("--dry-run", action="store_true")
+    policy_apply.add_argument("--output-dir", default=str(inventory.DEFAULT_OUTPUT_DIR))
+    policy_apply.add_argument("--sync", action=argparse.BooleanOptionalAction, default=True,
+                              help="Synchronize generated inventory after applying (default: true)")
+    policy_apply.add_argument("--no-validate", action="store_true")
+    policy_apply.add_argument("--schema", default=registry.DEFAULT_SCHEMA)
+    policy_apply.add_argument("--db-url-env", default=registry.DEFAULT_DB_URL_ENV)
+    def cmd_policy_apply(args):
+        import json
+        with open(args.policy_file) as f:
+            policy_def = json.load(f)
+        with open(args.action_file) as f:
+            action_def = json.load(f)
+        with connect(args) as conn:
+            result = registry.apply_policy_action(conn, args.schema, policy_def, action_def, dry_run=args.dry_run)
+            if args.sync and not args.dry_run:
+                result["inventory"] = inventory.sync_inventory(
+                    conn, args.schema, args.output_dir, source="node-policy-apply",
+                    note="policy apply", validate=not args.no_validate,
+                )
+        emit(result)
+        return 0
+    policy_apply.set_defaults(func=cmd_policy_apply)
+
+    labels = node_sub.add_parser("labels", help="Set or merge labels")
+    add_node_selection(labels)
+    labels.add_argument("--label", action="append", required=True, metavar="KEY=VALUE")
+    labels.add_argument("--replace", action="store_true")
+    add_node_output(labels)
+    labels.set_defaults(func=cmd_node_labels)
+
+    capabilities = node_sub.add_parser("capabilities", help="Set or merge capabilities")
+    add_node_selection(capabilities)
+    capabilities.add_argument("--capability", action="append", required=True)
+    capabilities.add_argument("--merge", action="store_true")
+    add_node_output(capabilities)
+    capabilities.set_defaults(func=cmd_node_capabilities)
+
+    connection = node_sub.add_parser("connection", help="Replace node connection facts")
+    add_node_selection(connection)
+    add_connection_args(connection)
+    add_node_output(connection)
+    connection.set_defaults(func=cmd_node_connection)
+
+    import_static = node_sub.add_parser("import-static", help="Import inventory/hosts.yml into the registry")
+    import_static.add_argument("--inventory", default=str(ROOT / "inventory" / "hosts.yml"))
+    import_static.add_argument("--host-vars-dir")
+    add_node_output(import_static)
+    import_static.set_defaults(func=cmd_node_import_static)
+
+    def cmd_node_import_runtime(args) -> int:
+        with connect(args) as conn:
+            result = inventory.import_runtime_inventory(conn, args.schema, args.inventory)
+            if args.sync:
+                result["inventory"] = inventory.sync_inventory(
+                    conn, args.schema, args.output_dir, source="runtime-import",
+                    note=f"imported {result['imported']} runtime hosts", validate=not args.no_validate,
+                )
+        emit(result)
+        return 0
+
+    import_runtime = node_sub.add_parser("import-runtime", help="Import inventory/runtime_hosts.yml (local-only hosts) into the registry")
+    import_runtime.add_argument("--inventory", default=str(ROOT / "inventory" / "runtime_hosts.yml"))
+    add_node_output(import_runtime)
+    import_runtime.set_defaults(func=cmd_node_import_runtime)
+
+    mon = sub.add_parser("monitor", help="Read-only fleet monitoring (Phase D Part 1; observer only)")
+    mon_sub = mon.add_subparsers(dest="monitor_command", required=True)
+
+    m_status = mon_sub.add_parser("status", help="Fleet health summary (stale observations shown as UNKNOWN)")
+    add_monitor_conns(m_status)
+    m_status.set_defaults(func=cmd_monitor_status)
+
+    m_nodes = mon_sub.add_parser("nodes", help="Latest health per node")
+    add_monitor_conns(m_nodes)
+    m_nodes.set_defaults(func=cmd_monitor_nodes)
+
+    m_node = mon_sub.add_parser("node", help="Latest health + recent observations for one node")
+    add_node_selection(m_node)
+    m_node.add_argument("--limit", type=int, default=20)
+    add_monitor_conns(m_node)
+    m_node.set_defaults(func=cmd_monitor_node)
+
+    m_events = mon_sub.add_parser("events", help="Recent health state-change events")
+    m_events.add_argument("--limit", type=int, default=50)
+    add_monitor_conns(m_events)
+    m_events.set_defaults(func=cmd_monitor_events)
+
+    m_check = mon_sub.add_parser("check", help="On-demand classification/check for one node (sleeping-aware)")
+    m_check.add_argument("--node", required=True, help="Node name")
+    m_check.add_argument("--os", action="store_true", help="Also collect OS metrics if SSH succeeds")
+    m_check.add_argument("--runtime", action="store_true", help="Also collect container-runtime state if SSH succeeds")
+    m_check.add_argument("--provider-state", action="store_true", help="Enrich with read-only instabox ls state")
+    m_check.add_argument("--no-persist", action="store_true", help="Do not write the observation")
+    add_monitor_conns(m_check)
+    m_check.set_defaults(func=cmd_monitor_check)
+
+    m_run = mon_sub.add_parser("run", help="Monitoring loop (active controller only; requires --active-controller)")
+    m_run.add_argument("--active-controller", action="store_true",
+                       help="Assert this process is the single active controller (Runner A)")
+    m_run.add_argument("--once", action="store_true", help="Run one cycle and exit")
+    m_run.add_argument("--provider-state", action="store_true", help="Enrich with read-only instabox ls state each cycle")
+    m_run.add_argument("--ssh-interval", type=int, help="SSH probe interval seconds (default 120)")
+    m_run.add_argument("--os-interval", type=int, help="OS metrics interval seconds (default 300)")
+    m_run.add_argument("--runtime-interval", type=int, help="Runtime check interval seconds (default 300)")
+    m_run.add_argument("--connect-timeout", type=int, help="Per-probe SSH connect timeout seconds (default 10)")
+    m_run.add_argument("--max-workers", type=int, help="Max concurrent probes (default 4)")
+    add_monitor_conns(m_run)
+    m_run.set_defaults(func=cmd_monitor_run)
+
+    inv = sub.add_parser("inventory", help="Generate and reconcile inventory")
+    inv_sub = inv.add_subparsers(dest="inventory_command", required=True)
+    for name, func in (("sync", cmd_inventory_sync), ("pull", cmd_inventory_pull), ("validate", cmd_inventory_validate),
+                       ("diff", cmd_inventory_diff), ("status", cmd_inventory_status)):
+        cmd = inv_sub.add_parser(name, help=f"{name} inventory")
+        cmd.add_argument("--output-dir", default=str(inventory.DEFAULT_OUTPUT_DIR))
+        if name != "validate":
+            cmd.add_argument("--schema", default=registry.DEFAULT_SCHEMA)
+            cmd.add_argument("--db-url-env", default=registry.DEFAULT_DB_URL_ENV)
+        if name == "sync":
+            cmd.add_argument("--note")
+            cmd.add_argument("--no-validate", action="store_true")
+        if name == "pull":
+            cmd.add_argument("--no-validate", action="store_true")
+        if name == "validate":
+            cmd.add_argument("--no-ansible", action="store_true")
+        cmd.set_defaults(func=func)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if getattr(args, "enabled", None) is True and getattr(args, "disabled", False):
+        parser.error("--enabled and --disabled are mutually exclusive")
+    try:
+        return args.func(args)
+    except (registry.RegistryError, inventory.InventoryError, OSError, ValueError) as exc:
+        print(f"infra: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

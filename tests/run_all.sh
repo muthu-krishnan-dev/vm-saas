@@ -3,6 +3,18 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ./tests/test_structure.sh
 python3 tests/test_inventory.py
+python3 tests/test_add_ssh_host.py
+python3 tests/test_infra_registry.py
+python3 tests/test_infra_inventory.py
+python3 tests/test_remove_ssh_host.py
+python3 tests/test_infra_sync_defaults.py
+python3 tests/test_fleet_monitor.py
+if [ "${INFRA_REGISTRY_INTEGRATION_TEST:-}" = "1" ]; then
+  python3 tests/test_infra_registry_integration.py
+else
+  echo "SKIP integration: set INFRA_REGISTRY_INTEGRATION_TEST=1 (requires disposable DB/schema)"
+fi
+./tests/test_inventory_graph.sh
 ./tests/test_syntax.sh
 ./tests/test_runner_selection.sh
 if [ -f secrets/neon-lease.env ]; then
