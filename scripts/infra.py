@@ -1146,6 +1146,8 @@ def build_parser() -> argparse.ArgumentParser:
     schedule.add_argument("--runtime", help="Filter by runtime")
     schedule.add_argument("--all", action="store_true", help="List all eligible nodes instead of selecting one")
     schedule.add_argument("--strategy", choices=["best-fit", "random", "least-loaded"], default="best-fit")
+    schedule.add_argument("--explain", action="store_true",
+                          help="Also list excluded nodes with ineligibility reasons")
     add_node_output(schedule)
     def cmd_node_schedule(args):
         labels = {}
@@ -1154,6 +1156,16 @@ def build_parser() -> argparse.ArgumentParser:
                 k, v = item.split("=", 1)
                 labels[k] = v
         with connect(args) as conn:
+            excluded = None
+            if args.explain:
+                excluded = []
+                for n in registry.list_nodes(conn, args.schema, include_deleted=False):
+                    reasons = registry.explain_ineligibility(
+                        n, capabilities=args.capability, labels=labels or None,
+                        min_cpu=args.min_cpu, min_memory_mb=args.min_memory_mb,
+                        environment=args.environment, runtime=args.runtime)
+                    if reasons:
+                        excluded.append({"nodeId": n.get("nodeId"), "reasons": reasons})
             if args.all:
                 result = registry.get_eligible_nodes(
                     conn, args.schema,
@@ -1164,7 +1176,10 @@ def build_parser() -> argparse.ArgumentParser:
                     environment=args.environment,
                     runtime=args.runtime,
                 )
-                emit({"ok": True, "eligible": result})
+                payload = {"ok": True, "eligible": result}
+                if excluded is not None:
+                    payload["excluded"] = excluded
+                emit(payload)
             else:
                 result = registry.select_node_for_workload(
                     conn, args.schema,
@@ -1176,7 +1191,10 @@ def build_parser() -> argparse.ArgumentParser:
                     runtime=args.runtime,
                     strategy=args.strategy,
                 )
-                emit({"ok": True, "selected": result})
+                payload = {"ok": True, "selected": result}
+                if excluded is not None:
+                    payload["excluded"] = excluded
+                emit(payload)
         return 0
     schedule.set_defaults(func=cmd_node_schedule)
 

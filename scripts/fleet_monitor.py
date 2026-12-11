@@ -60,7 +60,7 @@ class MonitorConfig:
 
 @dataclass
 class ProbeResult:
-    category: str  # ok|timeout|refused|auth_failed|dns_failed|config_error|failed|skipped|not_applicable
+    category: str  # ok|timeout|refused|auth_failed|dns_failed|config_error|provider_stopped|failed|skipped|not_applicable
     detail: str = ""
     duration_ms: int = 0
 
@@ -117,7 +117,8 @@ def classify(node: dict, probe: ProbeResult | None, *, provider_state: str | Non
     Management connectivity (SSH) is deliberately separated from VM
     availability: repeated SSH failures alone never prove a VM is down.
     `UNAVAILABLE` requires independent evidence — provider state
-    failed/stopped, or guest offline evidence (e.g. passive Tailscale)
+    failed/stopped, a provider-stopped SSH gateway refusal, or guest
+    offline evidence (e.g. passive Tailscale)
     combined with repeated failures on a node that cannot idle-pause.
     Guest-alive evidence caps any SSH failure at SUSPECT. Auth/config
     failures are always SUSPECT. Without independent evidence the result
@@ -163,6 +164,11 @@ def classify(node: dict, probe: ProbeResult | None, *, provider_state: str | Non
                               f"ssh {probe.category} but guest alive via independent evidence "
                               f"(evidence={evidence}); management path only, VM availability "
                               "not in question — not escalated")
+    if probe.category == "provider_stopped":
+        return Classification("UNAVAILABLE", "provider_stopped", True, "provider_stopped",
+                              "ssh gateway refused the connection stating the machine is stopped "
+                              "(independent provider evidence in the refusal itself); the VM cannot "
+                              "be reached until it is started externally")
     if provider in ("failed", "stopped"):
         return Classification("UNAVAILABLE", probe.category, True, probe.category,
                               f"ssh {probe.category} with provider state={provider} "
@@ -197,6 +203,13 @@ def categorize_ssh(returncode: int, stdout: str, stderr: str, timed_out: bool) -
     if returncode == 0:
         return ProbeResult("ok", (stdout or "").strip()[:200])
     text = (stderr or "").lower()
+    if "administratively prohibited" in text and "stopped" in text:
+        # The SSH gateway evaluated provider state and refused because the
+        # machine is stopped (observed live on warm_brook after guest
+        # poweroff). That refusal text is itself provider evidence — much
+        # stronger than a bare management-path failure.
+        detail = (stderr or stdout).strip().splitlines()[0][:300]
+        return ProbeResult("provider_stopped", detail)
     if timed_out or "timed out" in text or "timeout" in text or "connection timed out" in text or "operation timed out" in text:
         return ProbeResult("timeout", "ssh connect timed out")
     if "permission denied" in text:
@@ -424,6 +437,12 @@ def evaluate_node(node: dict, prober, *, provider_state: str | None, prev: dict 
     failures = prev_failures + 1 if (probe and probe.category != "ok") else 0
     cls = classify(node, probe, provider_state=provider_state, consecutive_timeouts=timeouts,
                    config=config, guest_evidence=guest_evidence, consecutive_failures=failures)
+    provider_state_out = str(provider_state or "unknown").lower()
+    if probe is not None and probe.category == "provider_stopped" and cls.health == "UNAVAILABLE":
+        # Record the gateway-derived provider evidence so downstream policy
+        # (recovery evidence) sees provider_state=stopped with its source.
+        metrics["provider_evidence"] = "ssh_gateway_refused_stopped"
+        provider_state_out = "stopped"
     if probe is not None and probe.category == "ok":
         if do_os and hasattr(prober, "collect_os_text"):
             metrics.update(parse_os_metrics(prober.collect_os_text()))
@@ -440,7 +459,7 @@ def evaluate_node(node: dict, prober, *, provider_state: str | None, prev: dict 
     row = {
         "node_id": node["nodeId"],
         "health_state": cls.health,
-        "provider_state": str(provider_state or "unknown").lower(),
+        "provider_state": provider_state_out,
         "ssh_state": cls.ssh_state,
         "runtime_state": runtime_state,
         "lifecycle_state": str(node.get("lifecycleState") or "").upper() or None,

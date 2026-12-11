@@ -274,5 +274,60 @@ class PolicyEvaluationTests(unittest.TestCase):
         self.assertFalse(registry.evaluate_policy(node, policy))
 
 
+class ExplainIneligibilityTests(unittest.TestCase):
+    def base(self, **over):
+        node = {
+            "nodeId": "n1", "enabled": True, "schedulingEligible": True,
+            "maintenanceMode": False, "lifecycleState": "AVAILABLE",
+            "environment": "PERSONAL", "runtime": "DOCKER",
+            "capabilities": ["ANSIBLE_MANAGED", "DOCKER"],
+            "labels": {"role": "worker"},
+            "resources": {"cpuCores": 4, "memoryMb": 8192},
+            "deletedAt": None,
+        }
+        node.update(over)
+        return node
+
+    def test_eligible_node_has_no_reasons(self):
+        self.assertEqual(registry.explain_ineligibility(self.base()), [])
+        self.assertEqual(registry.explain_ineligibility(
+            self.base(), capabilities=["DOCKER"], labels={"role": "worker"},
+            min_cpu=2, min_memory_mb=1024, environment="PERSONAL", runtime="DOCKER"), [])
+
+    def test_each_exclusion_reason(self):
+        cases = [
+            ({"enabled": False}, "disabled"),
+            ({"schedulingEligible": False}, "scheduling_ineligible"),
+            ({"maintenanceMode": True}, "maintenance_mode"),
+            ({"lifecycleState": "SLEEPING"}, "lifecycle_not_operational:SLEEPING"),
+            ({"deletedAt": "2026-01-01T00:00:00Z"}, "deleted"),
+        ]
+        for over, reason in cases:
+            with self.subTest(reason=reason):
+                self.assertIn(reason, registry.explain_ineligibility(self.base(**over)))
+
+    def test_requirement_mismatch_reasons(self):
+        node = self.base()
+        self.assertIn("environment_mismatch",
+                      registry.explain_ineligibility(node, environment="PROD"))
+        self.assertIn("runtime_mismatch",
+                      registry.explain_ineligibility(node, runtime="KVM"))
+        self.assertIn("missing_capabilities:GPU",
+                      registry.explain_ineligibility(node, capabilities=["DOCKER", "GPU"]))
+        self.assertIn("missing_labels:role=control",
+                      registry.explain_ineligibility(node, labels={"role": "control"}))
+        self.assertIn("insufficient_cpu",
+                      registry.explain_ineligibility(node, min_cpu=8))
+        self.assertIn("insufficient_memory",
+                      registry.explain_ineligibility(node, min_memory_mb=16384))
+
+    def test_multiple_reasons_collected(self):
+        reasons = registry.explain_ineligibility(
+            self.base(enabled=False, maintenanceMode=True, lifecycleState="DISABLED"))
+        self.assertIn("disabled", reasons)
+        self.assertIn("maintenance_mode", reasons)
+        self.assertIn("lifecycle_not_operational:DISABLED", reasons)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1021,6 +1021,57 @@ def rank_nodes_by_resources(nodes: list[dict], prefer_larger: bool = True) -> li
     return sorted(nodes, key=score, reverse=prefer_larger)
 
 
+def explain_ineligibility(
+    node: dict,
+    *,
+    capabilities: list[str] | None = None,
+    labels: dict[str, str] | None = None,
+    min_cpu: int | None = None,
+    min_memory_mb: int | None = None,
+    environment: str | None = None,
+    runtime: str | None = None,
+) -> list[str]:
+    """Pure explanation of why a node is excluded from scheduling.
+
+    Mirrors the default ``get_eligible_nodes`` filters (enabled +
+    scheduling-eligible required, maintenance/non-operational excluded,
+    then capability/label/resource/environment/runtime requirements).
+    Returns [] when the node is eligible under these requirements.
+    """
+    reasons: list[str] = []
+    if node.get("deletedAt"):
+        reasons.append("deleted")
+    if not node.get("enabled", True):
+        reasons.append("disabled")
+    if not node.get("schedulingEligible", True):
+        reasons.append("scheduling_ineligible")
+    if node.get("maintenanceMode"):
+        reasons.append("maintenance_mode")
+    lifecycle = node.get("lifecycleState") or ""
+    if lifecycle not in {"REGISTERED", "AVAILABLE", "BUSY"}:
+        reasons.append(f"lifecycle_not_operational:{lifecycle or 'unknown'}")
+    if environment and node.get("environment") != environment:
+        reasons.append("environment_mismatch")
+    if runtime and node.get("runtime") != runtime:
+        reasons.append("runtime_mismatch")
+    if capabilities:
+        missing = sorted(set(capabilities) - set(node.get("capabilities") or []))
+        if missing:
+            reasons.append("missing_capabilities:" + ",".join(missing))
+    if labels:
+        node_labels = node.get("labels") or {}
+        missing_labels = sorted(
+            f"{k}={v}" for k, v in labels.items() if node_labels.get(k) != v)
+        if missing_labels:
+            reasons.append("missing_labels:" + ",".join(missing_labels))
+    resources = node.get("resources") or {}
+    if min_cpu is not None and (resources.get("cpuCores") or 0) < min_cpu:
+        reasons.append("insufficient_cpu")
+    if min_memory_mb is not None and (resources.get("memoryMb") or 0) < min_memory_mb:
+        reasons.append("insufficient_memory")
+    return reasons
+
+
 def get_eligible_nodes(
     conn: psycopg.Connection,
     schema: str,

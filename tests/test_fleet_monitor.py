@@ -460,6 +460,47 @@ class EvidenceGatedTests(unittest.TestCase):
         self.assertEqual(fm.fetch_tailscale_evidence(runner=boom), {})
 
 
+class ProviderStoppedTests(unittest.TestCase):
+    """Gateway 'machine is stopped' refusal is provider evidence (Priority C)."""
+
+    GATEWAY_REFUSAL = ("channel 0: open failed: administratively prohibited: machine "
+                       "m_agrewrsb7jjor2u7lhto72dina is stopped; start it in the "
+                       "instabox dashboard")
+
+    def test_categorize_gateway_stopped_refusal(self):
+        r = fm.categorize_ssh(255, "", self.GATEWAY_REFUSAL, False)
+        self.assertEqual(r.category, "provider_stopped")
+        self.assertIn("is stopped", r.detail)
+
+    def test_administratively_prohibited_without_stopped_stays_failed(self):
+        r = fm.categorize_ssh(255, "", "channel 0: open failed: administratively prohibited", False)
+        self.assertEqual(r.category, "failed")
+
+    def test_provider_stopped_unavailable_even_when_idle_pause_possible(self):
+        cls = fm.classify(node(), fm.ProbeResult("provider_stopped", self.GATEWAY_REFUSAL),
+                          provider_state=None, consecutive_timeouts=0, config=CFG,
+                          consecutive_failures=1)
+        self.assertEqual(cls.health, "UNAVAILABLE")
+        self.assertEqual(cls.failure_category, "provider_stopped")
+        self.assertEqual(cls.ssh_state, "provider_stopped")
+
+    def test_guest_alive_caps_provider_stopped_at_suspect(self):
+        cls = fm.classify(node(), fm.ProbeResult("provider_stopped", self.GATEWAY_REFUSAL),
+                          provider_state=None, consecutive_timeouts=0, config=CFG,
+                          consecutive_failures=3, guest_evidence="alive")
+        self.assertEqual(cls.health, "SUSPECT")
+
+    def test_evaluate_node_records_gateway_provider_evidence(self):
+        row = fm.evaluate_node(node(), FakeProber("provider_stopped"), provider_state=None,
+                               prev=None, config=CFG, source="test", now=NOW)
+        self.assertEqual(row["health_state"], "UNAVAILABLE")
+        self.assertEqual(row["ssh_state"], "provider_stopped")
+        self.assertEqual(row["provider_state"], "stopped")
+        self.assertEqual(row["metrics"].get("provider_evidence"), "ssh_gateway_refused_stopped")
+        self.assertEqual(row["consecutive_failures"], 1)
+        self.assertEqual(row["consecutive_timeouts"], 0)
+
+
 class ResumeGapTests(unittest.TestCase):
     def test_no_gap_when_wall_and_monotonic_advance_together(self):
         self.assertEqual(fm.resume_gap_seconds(1000.0, 10.0, 1030.0, 40.0), 0.0)
