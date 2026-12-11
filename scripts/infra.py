@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import add_ssh_host
 import fleet_monitor as monitor
+import leadership
 import lease as exec_lease
 import recovery_executor
 import recovery_jobs
@@ -507,9 +508,19 @@ def cmd_monitor_check(args) -> int:
     return 0
 
 
+# --- Controller leadership (single-leader fencing over the execution lease) ---
+
+def cmd_leadership_status(args) -> int:
+    _recovery_load_env()
+    result = leadership.leadership_status(db_url_env=args.leadership_db_url_env)
+    emit(result)
+    return 0 if result.get("ok") else 2
+
+
 def cmd_monitor_run(args) -> int:
     import datetime as dt
     import random as _random
+    import socket as _socket
     import sys as _sys
     import time as _time
     monitor.assert_active_controller(args.active_controller)
@@ -519,6 +530,28 @@ def cmd_monitor_run(args) -> int:
     lock_fd = monitor.acquire_single_instance_lock()
     monitor.install_sigterm_handler()
     store = _monitor_store(args)
+    leader = None
+    if getattr(args, "leadership", False):
+        # Fail closed: without controller leadership this process must not
+        # write observations. Lease env shares the control DB connection var.
+        _recovery_load_env()
+        identity = args.runner_id or _socket.gethostname()
+        leader = leadership.ControllerLeadership(
+            owner=identity, runner_id=identity,
+            ttl_seconds=args.leadership_ttl,
+            db_url_env=args.leadership_db_url_env)
+        acquired = leader.acquire()
+        if not acquired.get("ok"):
+            print(f"monitor: ERROR could not acquire controller leadership "
+                  f"({acquired.get('reason')}); refusing to run (fail closed)",
+                  file=_sys.stderr)
+            emit({"ok": False, "error": "leadership_acquire_failed",
+                  "reason": acquired.get("reason"), "scope": leadership.SCOPE})
+            store.conn.close()
+            monitor.release_single_instance_lock(lock_fd)
+            return 2
+        print(f"monitor: controller leadership acquired generation={leader.generation} "
+              f"ttl={args.leadership_ttl}s", file=_sys.stderr)
     due: dict[str, dt.datetime] = {}
     last_os: dict[str, dt.datetime] = {}
     last_runtime: dict[str, dt.datetime] = {}
@@ -595,6 +628,23 @@ def cmd_monitor_run(args) -> int:
                     last_runtime.clear()
                     source = "scheduler_catchup"
             prev_wall_ts, prev_mono = wall_ts, mono
+            if leader is not None:
+                # Fencing check every iteration (covers sandbox resume: a
+                # lease that expired during the pause must be reacquired
+                # under a new generation before any further writes).
+                hb = leader.heartbeat()
+                if not hb.get("ok"):
+                    print(f"monitor: leadership lost ({hb.get('reason')}); "
+                          "attempting reacquire under a new generation",
+                          file=_sys.stderr)
+                    reacq = leader.reacquire()
+                    if not reacq.get("ok"):
+                        print(f"monitor: ERROR leadership reacquire failed "
+                              f"({reacq.get('reason')}); exiting (fail closed)",
+                              file=_sys.stderr)
+                        return 2
+                    print(f"monitor: leadership reacquired generation={leader.generation}",
+                          file=_sys.stderr)
             try:
                 cycle(dt.datetime.now(dt.timezone.utc), source=source)
             except Exception as exc:
@@ -612,6 +662,11 @@ def cmd_monitor_run(args) -> int:
     except KeyboardInterrupt:
         print("monitor: shutdown requested; exiting cleanly", file=_sys.stderr)
     finally:
+        if leader is not None and leader.is_leader:
+            try:
+                leader.release()
+            except Exception:
+                pass
         store.conn.close()
         monitor.release_single_instance_lock(lock_fd)
     return 0
@@ -711,20 +766,48 @@ def cmd_recovery_claim(args) -> int:
     monitor.assert_active_controller(args.active_controller)
     _recovery_load_env()
     worker = args.worker_id or socket.gethostname()
-    job_uuid = str(_uuid.uuid4())
-    lease = exec_lease.acquire(args.lease_scope, job_uuid, worker, "recovery-claim",
-                               args.ttl, db_url_env=args.control_db_url_env)
     store = _recovery_jobs_store(args)
     try:
-        job = store.claim_next(worker, int(lease["generation"]), args.ttl,
-                               dt.datetime.now(dt.timezone.utc))
+        if getattr(args, "leadership", False):
+            # Claim under controller leadership: the job records the
+            # leadership generation, so only the current leader (same
+            # generation) can execute it. Leadership is NOT released here:
+            # the holding leader adopts it again to execute. If this CLI
+            # acquired it fresh, it expires after --ttl if unused.
+            leader, lres, mode = leadership.ensure_leadership(
+                owner=worker, ttl_seconds=args.ttl,
+                db_url_env=args.control_db_url_env)
+            if leader is None:
+                emit({"ok": False, "error": "leadership_required",
+                      "reason": lres.get("reason"), "mode": mode,
+                      "holder": lres.get("holder")})
+                return 2
+            job = store.claim_next(worker, leader.fencing_generation, args.ttl,
+                                   dt.datetime.now(dt.timezone.utc))
+            emit({"ok": True, "claimed": job, "mode": "leadership",
+                  "leadership_mode": mode,
+                  "lease_generation": leader.fencing_generation,
+                  "leadership_generation": leader.fencing_generation,
+                  "worker_id": worker})
+            return 0
+        job_uuid = str(_uuid.uuid4())
+        lease = exec_lease.acquire(args.lease_scope, job_uuid, worker, "recovery-claim",
+                                   args.ttl, db_url_env=args.control_db_url_env)
+        if not lease.get("ok"):
+            emit({"ok": False, "error": f"could not acquire execution lease: {lease.get('reason')}",
+                  "lease_scope": args.lease_scope})
+            return 2
+        try:
+            job = store.claim_next(worker, int(lease["generation"]), args.ttl,
+                                   dt.datetime.now(dt.timezone.utc))
+        finally:
+            try:
+                exec_lease.release(args.lease_scope, job_uuid, "recovery-claim",
+                                   int(lease["generation"]), db_url_env=args.control_db_url_env)
+            except Exception:
+                pass
     finally:
         store.conn.close()
-        try:
-            exec_lease.release(args.lease_scope, job_uuid, "recovery-claim",
-                               int(lease["generation"]), db_url_env=args.control_db_url_env)
-        except Exception:
-            pass
     emit({"ok": True, "claimed": job, "lease_generation": lease["generation"], "lease_scope": args.lease_scope})
     return 0
 
@@ -741,13 +824,32 @@ def cmd_recovery_execute(args) -> int:
         return 2
     _recovery_load_env()
     worker = args.worker_id or socket.gethostname()
-    job_uuid = str(_uuid.uuid4())
-    lease = exec_lease.acquire(args.lease_scope, job_uuid, worker, "recovery-execute",
-                               args.ttl, db_url_env=args.control_db_url_env)
-    if not lease.get("ok"):
-        emit({"ok": False, "error": f"could not acquire execution lease: {lease.get('reason')}",
-              "lease_scope": args.lease_scope})
-        return 2
+    lease = None
+    job_uuid = None
+    leader = None
+    leader_mode = None
+    if getattr(args, "leadership", False):
+        # Execute under controller leadership: adopted sessions keep the
+        # generation the job was claimed under; fresh acquisitions claim
+        # and execute in this one invocation, then release.
+        leader, lres, leader_mode = leadership.ensure_leadership(
+            owner=worker, ttl_seconds=args.ttl,
+            db_url_env=args.control_db_url_env)
+        if leader is None:
+            emit({"ok": False, "error": "leadership_required",
+                  "reason": lres.get("reason"), "mode": leader_mode,
+                  "holder": lres.get("holder")})
+            return 2
+        generation = leader.fencing_generation
+    else:
+        job_uuid = str(_uuid.uuid4())
+        lease = exec_lease.acquire(args.lease_scope, job_uuid, worker, "recovery-execute",
+                                   args.ttl, db_url_env=args.control_db_url_env)
+        if not lease.get("ok"):
+            emit({"ok": False, "error": f"could not acquire execution lease: {lease.get('reason')}",
+                  "lease_scope": args.lease_scope})
+            return 2
+        generation = int(lease["generation"])
     store = _recovery_jobs_store(args)
     mstore = monitor.MonitoringStore(registry.connect(monitor.DEFAULT_DB_URL_ENV), args.monitor_schema)
     try:
@@ -765,7 +867,7 @@ def cmd_recovery_execute(args) -> int:
 
         executor = recovery_executor.RecoveryExecutor(store, verifier=verifier,
                                                       max_attempts=args.max_attempts)
-        outcome = executor.execute_next(worker, int(lease["generation"]), args.ttl,
+        outcome = executor.execute_next(worker, generation, args.ttl,
                                         dt.datetime.now(dt.timezone.utc))
     finally:
         try:
@@ -773,12 +875,18 @@ def cmd_recovery_execute(args) -> int:
         finally:
             store.conn.close()
             try:
-                exec_lease.release(args.lease_scope, job_uuid, "recovery-execute",
-                                   int(lease["generation"]), db_url_env=args.control_db_url_env)
+                if lease is not None:
+                    exec_lease.release(args.lease_scope, job_uuid, "recovery-execute",
+                                       generation, db_url_env=args.control_db_url_env)
+                elif leader is not None and leader_mode == "acquired":
+                    leader.release()
             except Exception:
                 pass
     emit({"ok": True, "simulated": True, "outcome": outcome,
-          "lease_generation": lease["generation"], "lease_scope": args.lease_scope})
+          "lease_generation": generation, "lease_scope": args.lease_scope,
+          "mode": "leadership" if leader is not None else "execution_lease",
+          "leadership_mode": leader_mode,
+          "leadership_generation": generation if leader is not None else None})
     return 0
 
 
@@ -1204,6 +1312,14 @@ def build_parser() -> argparse.ArgumentParser:
     m_run.add_argument("--runtime-interval", type=int, help="Runtime check interval seconds (default 300)")
     m_run.add_argument("--connect-timeout", type=int, help="Per-probe SSH connect timeout seconds (default 10)")
     m_run.add_argument("--max-workers", type=int, help="Max concurrent probes (default 4)")
+    m_run.add_argument("--leadership", action="store_true",
+                       help="Hold controller leadership (DB lease scope 'controller') while running; "
+                            "heartbeat-fenced, fail-closed if leadership is lost")
+    m_run.add_argument("--leadership-ttl", type=int, default=leadership.DEFAULT_TTL_SECONDS,
+                       help="Leadership lease TTL seconds (default 300)")
+    m_run.add_argument("--leadership-db-url-env", default=leadership.DEFAULT_DB_URL_ENV,
+                       help="Env var holding the control DB URL for the leadership lease")
+    m_run.add_argument("--runner-id", help="Leadership identity (default: hostname)")
     add_monitor_conns(m_run)
     m_run.set_defaults(func=cmd_monitor_run)
 
@@ -1242,6 +1358,10 @@ def build_parser() -> argparse.ArgumentParser:
     r_claim.add_argument("--worker-id", help="Claiming worker id (default: hostname)")
     r_claim.add_argument("--ttl", type=int, default=900, help="Lease/claim TTL seconds")
     r_claim.add_argument("--lease-scope", default="recovery")
+    r_claim.add_argument("--leadership", action="store_true",
+                         help="Claim under controller leadership generation instead of the "
+                              "recovery execution lease (adopts the running leader's session, "
+                              "or acquires one held until --ttl expiry)")
     _add_recovery_conns(r_claim)
     r_claim.set_defaults(func=cmd_recovery_claim)
 
@@ -1253,9 +1373,19 @@ def build_parser() -> argparse.ArgumentParser:
     r_exec.add_argument("--worker-id", help="Claiming worker id (default: hostname)")
     r_exec.add_argument("--ttl", type=int, default=900, help="Lease/claim TTL seconds")
     r_exec.add_argument("--lease-scope", default="recovery")
+    r_exec.add_argument("--leadership", action="store_true",
+                        help="Claim+execute under controller leadership generation instead of "
+                             "the recovery execution lease")
     r_exec.add_argument("--max-attempts", type=int, default=3, help="Bounded execution attempts before manual intervention")
     _add_recovery_conns(r_exec)
     r_exec.set_defaults(func=cmd_recovery_execute)
+
+    ld = sub.add_parser("leadership", help="Controller leadership (DB lease scope 'controller'; read-only status)")
+    ld_sub = ld.add_subparsers(dest="leadership_command", required=True)
+    ld_status = ld_sub.add_parser("status", help="Current controller leadership holder/generation (read-only)")
+    ld_status.add_argument("--leadership-db-url-env", default=leadership.DEFAULT_DB_URL_ENV,
+                           help="Env var holding the control DB URL for the leadership lease")
+    ld_status.set_defaults(func=cmd_leadership_status)
 
     inv = sub.add_parser("inventory", help="Generate and reconcile inventory")
     inv_sub = inv.add_subparsers(dest="inventory_command", required=True)
