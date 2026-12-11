@@ -61,6 +61,15 @@ Classification rules (pure function, unit-tested):
   `SUSPECT` (pause vs failure indistinguishable). Provider state
   `failed`/`stopped` is independent evidence → `UNAVAILABLE` on a failed probe
   (unless guest-alive evidence contradicts it).
+- Provider-stopped gateway refusal: when the InstaBox SSH gateway refuses with
+  `administratively prohibited: machine ... is stopped`, the probe category is
+  `provider_stopped` — the refusal itself is independent provider evidence →
+  `UNAVAILABLE` even when idle-pause is possible (guest-alive evidence still
+  caps it at `SUSPECT`). Recorded as `provider_state=stopped` with
+  `metrics.provider_evidence=ssh_gateway_refused_stopped` so recovery policy
+  sees the evidence source. Provider cooldown (`cooldownUntil`, parsed by
+  `scripts/lifecycle.py`) is not a monitor input; during cooldown the provider
+  state is `paused` → `SLEEPING`, never probed.
 - Unknown provider/evidence state stays `UNKNOWN`/`SUSPECT` until a probe plus
   evidence says otherwise — uncertainty is never invented away.
 - Local-controller node → `AVAILABLE`/`BUSY` by lifecycle, `ssh_state=not_applicable`.
@@ -125,7 +134,7 @@ python3 scripts/infra.py monitor node <name> --limit 20 # latest + recent observ
 python3 scripts/infra.py monitor events --limit 50      # state-change events
 python3 scripts/infra.py monitor check --node <name>    # on-demand; sleeping/disabled/maintenance never probed
 python3 scripts/infra.py monitor check --node <name> --os --runtime
-python3 scripts/infra.py monitor run --active-controller [--once] [--provider-state]
+python3 scripts/infra.py monitor run --active-controller [--once] [--provider-state] [--leadership]
 make monitor-status
 ```
 

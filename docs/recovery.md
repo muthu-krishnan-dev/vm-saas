@@ -33,8 +33,16 @@ transaction**: recovers expired claims (CLAIMED/RUNNING past expiry →
 PENDING), selects the oldest PENDING job `FOR UPDATE SKIP LOCKED`, marks it
 CLAIMED with worker + generation + expiry, attempts++. The lease is
 released after the claim transaction; Phase H executors will hold a lease
-for the whole execution. This is claim safety, **not** controller leadership
-(Phase G).
+for the whole execution. This is claim safety, **not** controller leadership.
+
+With `--leadership`, claim/execute instead fence on the **controller
+leadership generation** (scope `controller`, see `docs/leadership.md`): the
+job records that generation, so only the current leader can execute it.
+`claim --leadership` adopts the running leader's session (same worker
+identity) or acquires one held until `--ttl` expiry — it does not release,
+because execution must present the same generation. `execute --leadership`
+adopts when possible and releases only a session it acquired itself in the
+same invocation.
 
 ## CLI
 
@@ -42,7 +50,8 @@ for the whole execution. This is claim safety, **not** controller leadership
 python3 scripts/infra.py recovery status
 python3 scripts/infra.py recovery jobs [--status PENDING] [--node <name>] [--limit 50]
 python3 scripts/infra.py recovery evaluate [--dry-run] [--required-failures 3] [--stale-seconds 900] [--cooldown-seconds 1800]
-python3 scripts/infra.py recovery claim --active-controller [--worker-id <id>] [--ttl 900]
+python3 scripts/infra.py recovery claim --active-controller [--worker-id <id>] [--ttl 900] [--leadership]
+python3 scripts/infra.py recovery execute --active-controller --simulation [--leadership]
 make recovery-migrate   # owner creds
 make recovery-status
 ```

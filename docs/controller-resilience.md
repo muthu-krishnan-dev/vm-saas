@@ -45,3 +45,5 @@ No single InstaBox VM is the only Ansible execution point. Any eligible runner c
 - Portable project structure, git-tracked config, documented runner model.
 - Runner selection script (`scripts/select_runner.py`) for local/manual selection from inventory facts (no coordinator yet).
 - Job record/lock helper (`scripts/job_lock.sh`) to prevent accidental duplicate local runs.
+- Controller leadership (`scripts/leadership.py`, `docs/leadership.md`): DB-lease single-leader election with monotonic fencing generation over scope `controller`; `monitor run --leadership` heartbeats and exits fail-closed on fencing loss; recovery claim/execute can fence on the leadership generation. Runner B remains a manual standby — never auto-activated.
+- Sleeping-aware fleet monitoring (Phase D) and the simulation-only recovery executor (Phase H) run on the leader only; see `docs/monitoring.md` and `docs/recovery.md`.
