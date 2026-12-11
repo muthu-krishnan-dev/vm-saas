@@ -14,6 +14,10 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import add_ssh_host
 import fleet_monitor as monitor
+import lease as exec_lease
+import recovery_executor
+import recovery_jobs
+import recovery_policy
 import infra_inventory as inventory
 import infra_registry as registry
 
@@ -480,12 +484,16 @@ def cmd_monitor_check(args) -> int:
     try:
         prev_map = store.fetch_latest([args.node])
         provider_states = monitor.fetch_provider_states() if args.provider_state else {}
+        ts_evidence = monitor.fetch_tailscale_evidence() if args.tailscale_evidence else {}
         prober = monitor.SshProber(node, cfg)
         now = dt.datetime.now(dt.timezone.utc)
         row = monitor.evaluate_node(
             node, prober,
             provider_state=provider_states.get((node.get("metadata") or {}).get("instabox_id"))
             or provider_states.get((node.get("metadata") or {}).get("instabox_name")),
+            guest_evidence=ts_evidence.get((node.get("metadata") or {}).get("instabox_name"))
+            or ts_evidence.get((node.get("metadata") or {}).get("instabox_id"))
+            or ts_evidence.get(args.node),
             prev=prev_map.get(args.node), config=cfg, source="manual", now=now,
             do_os=args.os, do_runtime=args.runtime,
         )
@@ -502,74 +510,275 @@ def cmd_monitor_check(args) -> int:
 def cmd_monitor_run(args) -> int:
     import datetime as dt
     import random as _random
+    import sys as _sys
     import time as _time
     monitor.assert_active_controller(args.active_controller)
     _monitor_load_env()
     cfg = _monitor_config(args)
     rng = _random.Random()
+    lock_fd = monitor.acquire_single_instance_lock()
+    monitor.install_sigterm_handler()
     store = _monitor_store(args)
     due: dict[str, dt.datetime] = {}
     last_os: dict[str, dt.datetime] = {}
     last_runtime: dict[str, dt.datetime] = {}
+
+    def cycle(now: dt.datetime, source: str = "scheduler") -> None:
+        with connect(args) as rconn:
+            nodes = monitor.target_nodes(
+                registry.list_nodes(rconn, args.schema, include_deleted=False))
+        due_nodes = [n for n in nodes if due.get(n["nodeId"], now) <= now]
+        if not due_nodes:
+            return
+        prev_map = store.fetch_latest([n["nodeId"] for n in due_nodes])
+        provider_states = monitor.fetch_provider_states() if args.provider_state else {}
+        ts_evidence = monitor.fetch_tailscale_evidence() if args.tailscale_evidence else {}
+        rows = monitor.run_cycle(
+            due_nodes, prev_map, cfg,
+            prober_factory=lambda node: monitor.SshProber(node, cfg),
+            provider_states=provider_states, source=source, now=now,
+            allow_probe=not args.no_probe, guest_evidence=ts_evidence,
+        )
+        by_id = {n["nodeId"]: n for n in due_nodes}
+        for row in rows:
+            if row["ssh_state"] != "ok" or args.no_probe:
+                continue
+            nid = row["node_id"]
+            prober = None
+            if (now - last_os.get(nid, now - dt.timedelta(seconds=cfg.os_interval))).total_seconds() >= cfg.os_interval:
+                prober = prober or monitor.SshProber(by_id[nid], cfg)
+                row["metrics"].update(monitor.parse_os_metrics(prober.collect_os_text()))
+                last_os[nid] = now
+            if (now - last_runtime.get(nid, now - dt.timedelta(seconds=cfg.runtime_interval))).total_seconds() >= cfg.runtime_interval:
+                prober = prober or monitor.SshProber(by_id[nid], cfg)
+                state, detail, version = prober.collect_runtime()
+                row["runtime_state"] = state
+                row["metrics"]["runtime_detail"] = detail
+                if version:
+                    row["metrics"]["docker_server_version"] = version
+                last_runtime[nid] = now
+        try:
+            saved = store.persist_batch(rows, prev_map, cfg)
+            print(f"monitor: cycle nodes={len(rows)} saved={saved}", file=_sys.stderr)
+        except Exception as exc:
+            print(f"monitor: WARNING database write failed ({exc}); cycle dropped, will retry next cycle",
+                  file=_sys.stderr)
+        for row in rows:
+            nid = row["node_id"]
+            if row["ssh_state"] in ("skipped", "not_applicable") or row["health_state"] in (
+                    "SLEEPING", "DISABLED", "MAINTENANCE"):
+                delay = monitor.compute_delay(cfg.excluded_interval, 0, cfg, rng)
+            elif row["consecutive_failures"] > 0:
+                delay = monitor.compute_delay(cfg.ssh_interval, row["consecutive_failures"], cfg, rng)
+            else:
+                delay = monitor.compute_delay(cfg.ssh_interval, 0, cfg, rng)
+            due[nid] = now + dt.timedelta(seconds=delay)
+
+    prev_wall_ts: float | None = None
+    prev_mono: float | None = None
     try:
         while True:
-            now = dt.datetime.now(dt.timezone.utc)
-            with connect(args) as rconn:
-                nodes = monitor.target_nodes(
-                    registry.list_nodes(rconn, args.schema, include_deleted=False))
-            due_nodes = [n for n in nodes
-                         if due.get(n["nodeId"], now) <= now]
-            if due_nodes:
-                prev_map = store.fetch_latest([n["nodeId"] for n in due_nodes])
-                provider_states = monitor.fetch_provider_states() if args.provider_state else {}
-                # Probe concurrently (bounded by cfg.max_workers). OS/runtime
-                # observations piggyback only when their own intervals elapsed.
-                rows = monitor.run_cycle(
-                    due_nodes, prev_map, cfg,
-                    prober_factory=lambda node: monitor.SshProber(node, cfg),
-                    provider_states=provider_states, source="scheduler", now=now,
-                )
-                by_id = {n["nodeId"]: n for n in due_nodes}
-                for row in rows:
-                    if row["ssh_state"] != "ok":
-                        continue
-                    nid = row["node_id"]
-                    prober = None
-                    if (now - last_os.get(nid, now - dt.timedelta(seconds=cfg.os_interval))).total_seconds() >= cfg.os_interval:
-                        prober = prober or monitor.SshProber(by_id[nid], cfg)
-                        row["metrics"].update(monitor.parse_os_metrics(prober.collect_os_text()))
-                        last_os[nid] = now
-                    if (now - last_runtime.get(nid, now - dt.timedelta(seconds=cfg.runtime_interval))).total_seconds() >= cfg.runtime_interval:
-                        prober = prober or monitor.SshProber(by_id[nid], cfg)
-                        state, detail, version = prober.collect_runtime()
-                        row["runtime_state"] = state
-                        row["metrics"]["runtime_detail"] = detail
-                        if version:
-                            row["metrics"]["docker_server_version"] = version
-                        last_runtime[nid] = now
-                try:
-                    saved = store.persist_batch(rows, prev_map, cfg)
-                    print(f"monitor: cycle nodes={len(rows)} saved={saved}", file=sys.stderr)
-                except Exception as exc:
-                    print(f"monitor: WARNING database write failed ({exc}); cycle dropped, will retry next cycle",
-                          file=sys.stderr)
-                for row in rows:
-                    nid = row["node_id"]
-                    if row["ssh_state"] in ("skipped", "not_applicable") or row["health_state"] in (
-                            "SLEEPING", "DISABLED", "MAINTENANCE"):
-                        delay = monitor.compute_delay(cfg.excluded_interval, 0, cfg, rng)
-                    elif row["consecutive_failures"] > 0:
-                        delay = monitor.compute_delay(cfg.ssh_interval, row["consecutive_failures"], cfg, rng)
-                    else:
-                        delay = monitor.compute_delay(cfg.ssh_interval, 0, cfg, rng)
-                    due[nid] = now + dt.timedelta(seconds=delay)
+            wall_ts = _time.time()
+            mono = _time.monotonic()
+            source = "scheduler"
+            if prev_wall_ts is not None:
+                gap_s = monitor.loop_resume_gap(
+                    prev_wall_ts, prev_mono, wall_ts, mono,
+                    drift_threshold_s=float(getattr(cfg, "resume_gap_threshold", 60)),
+                    stall_threshold_s=float(getattr(cfg, "resume_stall_threshold", 90)))
+                if gap_s > 0:
+                    print(f"monitor: resume detected after ~{gap_s:.0f}s sandbox pause; "
+                          "running catch-up cycle (no backfill for the paused gap)",
+                          file=_sys.stderr)
+                    due.clear()
+                    last_os.clear()
+                    last_runtime.clear()
+                    source = "scheduler_catchup"
+            prev_wall_ts, prev_mono = wall_ts, mono
+            try:
+                cycle(dt.datetime.now(dt.timezone.utc), source=source)
+            except Exception as exc:
+                if args.once:
+                    raise
+                print(f"monitor: WARNING cycle failed ({exc}); continuing after backoff", file=_sys.stderr)
+                _time.sleep(30)
+                continue
             if args.once:
                 break
+            now = dt.datetime.now(dt.timezone.utc)
             future = [t for t in due.values() if t > now]
             sleep_s = 5.0 if not future else max(1.0, min(30.0, (min(future) - now).total_seconds()))
             _time.sleep(sleep_s)
+    except KeyboardInterrupt:
+        print("monitor: shutdown requested; exiting cleanly", file=_sys.stderr)
     finally:
         store.conn.close()
+        monitor.release_single_instance_lock(lock_fd)
+    return 0
+
+# --- Phase E Part 1: recovery policy + persistent jobs (no execution) ---
+
+def _recovery_load_env() -> None:
+    monitor.load_env_file(ROOT / "secrets" / "neon-registry.env")
+    monitor.load_env_file(ROOT / "secrets" / "neon-monitoring.env")
+    monitor.load_env_file(ROOT / "secrets" / "neon-lease.env")
+
+
+def _recovery_jobs_store(args):
+    return recovery_jobs.RecoveryJobsStore(
+        registry.connect(args.control_db_url_env), args.control_schema)
+
+
+def _recovery_nodes_and_latest(args):
+    _recovery_load_env()
+    with connect(args) as rconn:
+        nodes = registry.list_nodes(rconn, args.schema, include_deleted=False)
+    mstore = monitor.MonitoringStore(registry.connect(monitor.DEFAULT_DB_URL_ENV), args.monitor_schema)
+    try:
+        latest = mstore.fetch_latest()
+    finally:
+        mstore.conn.close()
+    return nodes, latest
+
+
+def cmd_recovery_status(args) -> int:
+    _recovery_load_env()
+    store = _recovery_jobs_store(args)
+    try:
+        counts = store.counts_by_status()
+        recent = store.list_jobs(limit=10)
+    finally:
+        store.conn.close()
+    emit({"ok": True, "schema": args.control_schema, "counts_by_status": counts, "recent": recent})
+    return 0
+
+
+def cmd_recovery_jobs(args) -> int:
+    _recovery_load_env()
+    store = _recovery_jobs_store(args)
+    try:
+        jobs = store.list_jobs(status=args.status, node_id=args.node, limit=args.limit)
+    finally:
+        store.conn.close()
+    emit({"ok": True, "count": len(jobs), "jobs": jobs})
+    return 0
+
+
+def cmd_recovery_evaluate(args) -> int:
+    import datetime as dt
+    cfg = recovery_policy.RecoveryPolicyConfig(
+        required_consecutive_failures=args.required_failures,
+        stale_seconds=args.stale_seconds,
+        cooldown_seconds=args.cooldown_seconds,
+    )
+    nodes, latest = _recovery_nodes_and_latest(args)
+    now = dt.datetime.now(dt.timezone.utc)
+    decisions = recovery_policy.evaluate_all(nodes, latest, cfg, now)
+    created, skipped = [], []
+    store = None
+    try:
+        if not args.dry_run:
+            store = _recovery_jobs_store(args)
+        for d in decisions:
+            if d["action"] != "create":
+                skipped.append({"node_id": d["node_id"], "reason": d["reason"]})
+                continue
+            if args.dry_run:
+                skipped.append({"node_id": d["node_id"], "reason": "dry-run: would create", "would_create": True})
+                continue
+            last_at = store.last_job_at(d["node_id"], d["job_type"])
+            if last_at is not None and (now - last_at).total_seconds() < cfg.cooldown_seconds:
+                skipped.append({"node_id": d["node_id"], "reason": f"cooldown ({cfg.cooldown_seconds}s since last job)"})
+                continue
+            row, existing = store.create_job_if_absent(d)
+            if row:
+                created.append(row)
+            else:
+                skipped.append({"node_id": d["node_id"],
+                                "reason": f"active job already exists (id={existing['job_id'] if existing else '?'} status={existing['status'] if existing else '?'})"})
+    finally:
+        if store:
+            store.conn.close()
+    emit({"ok": True, "dry_run": args.dry_run, "created": len(created), "created_jobs": created,
+          "skipped": skipped, "decisions": decisions})
+    return 0
+
+
+def cmd_recovery_claim(args) -> int:
+    import datetime as dt
+    import socket
+    import uuid as _uuid
+    monitor.assert_active_controller(args.active_controller)
+    _recovery_load_env()
+    worker = args.worker_id or socket.gethostname()
+    job_uuid = str(_uuid.uuid4())
+    lease = exec_lease.acquire(args.lease_scope, job_uuid, worker, "recovery-claim",
+                               args.ttl, db_url_env=args.control_db_url_env)
+    store = _recovery_jobs_store(args)
+    try:
+        job = store.claim_next(worker, int(lease["generation"]), args.ttl,
+                               dt.datetime.now(dt.timezone.utc))
+    finally:
+        store.conn.close()
+        try:
+            exec_lease.release(args.lease_scope, job_uuid, "recovery-claim",
+                               int(lease["generation"]), db_url_env=args.control_db_url_env)
+        except Exception:
+            pass
+    emit({"ok": True, "claimed": job, "lease_generation": lease["generation"], "lease_scope": args.lease_scope})
+    return 0
+
+
+def cmd_recovery_execute(args) -> int:
+    """Phase H minimal executor: lease-guarded claim + simulation execution."""
+    import datetime as dt
+    import socket
+    import uuid as _uuid
+    monitor.assert_active_controller(args.active_controller)
+    if not args.simulation:
+        emit({"ok": False, "error": "Phase H minimal executor supports simulation mode only; "
+                                    "pass --simulation (no real recovery actions are registered)"})
+        return 2
+    _recovery_load_env()
+    worker = args.worker_id or socket.gethostname()
+    job_uuid = str(_uuid.uuid4())
+    lease = exec_lease.acquire(args.lease_scope, job_uuid, worker, "recovery-execute",
+                               args.ttl, db_url_env=args.control_db_url_env)
+    if not lease.get("ok"):
+        emit({"ok": False, "error": f"could not acquire execution lease: {lease.get('reason')}",
+              "lease_scope": args.lease_scope})
+        return 2
+    store = _recovery_jobs_store(args)
+    mstore = monitor.MonitoringStore(registry.connect(monitor.DEFAULT_DB_URL_ENV), args.monitor_schema)
+    try:
+        def verifier(job, action_result, now):
+            latest = mstore.fetch_latest([job["node_id"]]).get(job["node_id"])
+            if not latest:
+                return {"verified": False, "detail": "no monitoring observation for node"}
+            observed = recovery_executor._as_dt(latest.get("observed_at"))
+            fresh = observed is not None and (now - observed).total_seconds() <= 900
+            health = latest.get("health_state")
+            return {"verified": bool(fresh and health in ("AVAILABLE", "BUSY")),
+                    "health_state": health, "fresh": fresh,
+                    "observed_at": observed.isoformat() if observed else None,
+                    "detail": f"latest monitoring health={health} fresh={fresh}"}
+
+        executor = recovery_executor.RecoveryExecutor(store, verifier=verifier,
+                                                      max_attempts=args.max_attempts)
+        outcome = executor.execute_next(worker, int(lease["generation"]), args.ttl,
+                                        dt.datetime.now(dt.timezone.utc))
+    finally:
+        try:
+            mstore.conn.close()
+        finally:
+            store.conn.close()
+            try:
+                exec_lease.release(args.lease_scope, job_uuid, "recovery-execute",
+                                   int(lease["generation"]), db_url_env=args.control_db_url_env)
+            except Exception:
+                pass
+    emit({"ok": True, "simulated": True, "outcome": outcome,
+          "lease_generation": lease["generation"], "lease_scope": args.lease_scope})
     return 0
 
 
@@ -977,6 +1186,7 @@ def build_parser() -> argparse.ArgumentParser:
     m_check.add_argument("--os", action="store_true", help="Also collect OS metrics if SSH succeeds")
     m_check.add_argument("--runtime", action="store_true", help="Also collect container-runtime state if SSH succeeds")
     m_check.add_argument("--provider-state", action="store_true", help="Enrich with read-only instabox ls state")
+    m_check.add_argument("--tailscale-evidence", action="store_true", help="Enrich with passive Tailscale guest-liveness evidence (never sends traffic to VMs)")
     m_check.add_argument("--no-persist", action="store_true", help="Do not write the observation")
     add_monitor_conns(m_check)
     m_check.set_defaults(func=cmd_monitor_check)
@@ -985,7 +1195,10 @@ def build_parser() -> argparse.ArgumentParser:
     m_run.add_argument("--active-controller", action="store_true",
                        help="Assert this process is the single active controller (Runner A)")
     m_run.add_argument("--once", action="store_true", help="Run one cycle and exit")
+    m_run.add_argument("--no-probe", action="store_true",
+                       help="Classify-only mode: no network probes at all (safe soak/audit runs)")
     m_run.add_argument("--provider-state", action="store_true", help="Enrich with read-only instabox ls state each cycle")
+    m_run.add_argument("--tailscale-evidence", action="store_true", help="Enrich each cycle with passive Tailscale guest-liveness evidence")
     m_run.add_argument("--ssh-interval", type=int, help="SSH probe interval seconds (default 120)")
     m_run.add_argument("--os-interval", type=int, help="OS metrics interval seconds (default 300)")
     m_run.add_argument("--runtime-interval", type=int, help="Runtime check interval seconds (default 300)")
@@ -993,6 +1206,56 @@ def build_parser() -> argparse.ArgumentParser:
     m_run.add_argument("--max-workers", type=int, help="Max concurrent probes (default 4)")
     add_monitor_conns(m_run)
     m_run.set_defaults(func=cmd_monitor_run)
+
+    rec = sub.add_parser("recovery", help="Recovery policy + persistent job queue (Phase E; no execution yet)")
+    rec_sub = rec.add_subparsers(dest="recovery_command", required=True)
+
+    def _add_recovery_conns(p):
+        p.add_argument("--schema", default=registry.DEFAULT_SCHEMA)
+        p.add_argument("--db-url-env", default=registry.DEFAULT_DB_URL_ENV)
+        p.add_argument("--monitor-schema", default=monitor.DEFAULT_SCHEMA)
+        p.add_argument("--control-schema", default=recovery_jobs.DEFAULT_SCHEMA)
+        p.add_argument("--control-db-url-env", default="NEON_LEASE_DATABASE_URL")
+
+    r_status = rec_sub.add_parser("status", help="Job counts by status + recent jobs")
+    _add_recovery_conns(r_status)
+    r_status.set_defaults(func=cmd_recovery_status)
+
+    r_jobs = rec_sub.add_parser("jobs", help="List recovery jobs")
+    r_jobs.add_argument("--status", help="Filter by status (PENDING/CLAIMED/RUNNING/SUCCEEDED/FAILED/CANCELLED)")
+    r_jobs.add_argument("--node", help="Filter by node id")
+    r_jobs.add_argument("--limit", type=int, default=50)
+    _add_recovery_conns(r_jobs)
+    r_jobs.set_defaults(func=cmd_recovery_jobs)
+
+    r_eval = rec_sub.add_parser("evaluate", help="Evaluate recovery policy over latest monitoring observations and create jobs")
+    r_eval.add_argument("--dry-run", action="store_true", help="Report decisions without creating jobs")
+    r_eval.add_argument("--required-failures", type=int, default=3)
+    r_eval.add_argument("--stale-seconds", type=int, default=900)
+    r_eval.add_argument("--cooldown-seconds", type=int, default=1800)
+    _add_recovery_conns(r_eval)
+    r_eval.set_defaults(func=cmd_recovery_evaluate)
+
+    r_claim = rec_sub.add_parser("claim", help="Claim next pending job under execution lease (active controller only)")
+    r_claim.add_argument("--active-controller", action="store_true", required=True,
+                         help="Assert this process is the single active controller")
+    r_claim.add_argument("--worker-id", help="Claiming worker id (default: hostname)")
+    r_claim.add_argument("--ttl", type=int, default=900, help="Lease/claim TTL seconds")
+    r_claim.add_argument("--lease-scope", default="recovery")
+    _add_recovery_conns(r_claim)
+    r_claim.set_defaults(func=cmd_recovery_claim)
+
+    r_exec = rec_sub.add_parser("execute", help="Execute next claimed job in simulation mode (Phase H minimal, NOOP only)")
+    r_exec.add_argument("--active-controller", action="store_true", required=True,
+                        help="Assert this process is the single active controller")
+    r_exec.add_argument("--simulation", action="store_true",
+                        help="Required: run NOOP simulation only; no real recovery actions exist yet")
+    r_exec.add_argument("--worker-id", help="Claiming worker id (default: hostname)")
+    r_exec.add_argument("--ttl", type=int, default=900, help="Lease/claim TTL seconds")
+    r_exec.add_argument("--lease-scope", default="recovery")
+    r_exec.add_argument("--max-attempts", type=int, default=3, help="Bounded execution attempts before manual intervention")
+    _add_recovery_conns(r_exec)
+    r_exec.set_defaults(func=cmd_recovery_execute)
 
     inv = sub.add_parser("inventory", help="Generate and reconcile inventory")
     inv_sub = inv.add_subparsers(dest="inventory_command", required=True)

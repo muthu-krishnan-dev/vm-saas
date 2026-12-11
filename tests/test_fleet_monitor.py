@@ -5,6 +5,7 @@ import json
 import os
 import random
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -86,9 +87,16 @@ class ClassificationTests(unittest.TestCase):
         self.assertFalse(c3.probe_allowed)
 
     def test_timeout_progression_no_idle_pause_becomes_unavailable(self):
+        # Genuine unavailability requires independent evidence: guest offline
+        # (e.g. passive Tailscale) + repeated timeouts + no idle-pause possible.
         c3 = fm.classify(node(idle=False), fm.ProbeResult("timeout"), provider_state=None,
-                         consecutive_timeouts=3, config=CFG)
+                         consecutive_timeouts=3, config=CFG, guest_evidence="offline")
         self.assertEqual(c3.health, "UNAVAILABLE")
+        # Same timeouts with NO independent evidence stay SUSPECT (unproven).
+        c_unknown = fm.classify(node(idle=False), fm.ProbeResult("timeout"), provider_state=None,
+                                consecutive_timeouts=3, config=CFG)
+        self.assertEqual(c_unknown.health, "SUSPECT")
+        self.assertIn("no independent", c_unknown.detail)
 
     def test_auth_failure_is_suspect_never_sleeping(self):
         cls = fm.classify(node(), fm.ProbeResult("auth_failed"), provider_state=None,
@@ -316,6 +324,170 @@ class ProviderStateTests(unittest.TestCase):
             stderr = "nope"
 
         self.assertEqual(fm.fetch_provider_states(runner=lambda *a, **k: P()), {})
+
+
+class AuditFixTests(unittest.TestCase):
+    def test_single_instance_lock_blocks_second_holder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "monitor.lock"
+            fd = fm.acquire_single_instance_lock(path)
+            try:
+                with self.assertRaises(fm.MonitorError):
+                    fm.acquire_single_instance_lock(path)
+            finally:
+                fm.release_single_instance_lock(fd)
+            fd2 = fm.acquire_single_instance_lock(path)  # free again after release
+            fm.release_single_instance_lock(fd2)
+
+    def test_no_probe_mode_never_calls_prober(self):
+        prober = FakeProber("ok")
+        row = fm.evaluate_node(node(), prober, provider_state=None, prev=None,
+                               config=CFG, source="soak", now=NOW, allow_probe=False)
+        self.assertEqual(prober.calls, 0)
+        self.assertEqual(row["health_state"], "UNKNOWN")
+        self.assertEqual(row["ssh_state"], "unknown")
+
+    def test_sigterm_handler_installed(self):
+        import signal
+        previous = signal.getsignal(signal.SIGTERM)
+        try:
+            fm.install_sigterm_handler()
+            self.assertTrue(callable(signal.getsignal(signal.SIGTERM)))
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+
+class EvidenceGatedTests(unittest.TestCase):
+    """SSH management failures alone never prove VM unavailability."""
+
+    def test_ssh_blocked_guest_alive_stays_suspect_not_sleeping(self):
+        cls = fm.classify(node(), fm.ProbeResult("timeout", "t"), provider_state=None,
+                          consecutive_timeouts=3, config=CFG, guest_evidence="alive")
+        self.assertEqual(cls.health, "SUSPECT")
+        self.assertIn("guest alive", cls.detail)
+
+    def test_sshd_stopped_guest_alive_failed_stays_suspect(self):
+        prev = {"consecutive_failures": 2, "consecutive_timeouts": 0, "last_success_at": None}
+        row = fm.evaluate_node(node(), FakeProber("failed"), provider_state=None, prev=prev,
+                               config=CFG, source="test", now=NOW, guest_evidence="alive")
+        self.assertEqual(row["health_state"], "SUSPECT")
+        self.assertEqual(row["consecutive_failures"], 3)
+        self.assertEqual(row["consecutive_timeouts"], 0)
+        self.assertEqual(row["metrics"].get("guest_evidence"), "alive")
+
+    def test_repeated_failed_without_evidence_never_unavailable(self):
+        cls = fm.classify(node(idle=False), fm.ProbeResult("failed", "machine unreachable"),
+                          provider_state=None, consecutive_timeouts=0, config=CFG,
+                          consecutive_failures=9)
+        self.assertEqual(cls.health, "SUSPECT")
+
+    def test_failed_offline_evidence_no_idle_becomes_unavailable(self):
+        cls = fm.classify(node(idle=False), fm.ProbeResult("failed", "machine unreachable"),
+                          provider_state=None, consecutive_timeouts=0, config=CFG,
+                          consecutive_failures=3, guest_evidence="offline")
+        self.assertEqual(cls.health, "UNAVAILABLE")
+        # With idle-pause possible, offline evidence cannot distinguish pause
+        # from failure -> stays SUSPECT.
+        cls_idle = fm.classify(node(), fm.ProbeResult("failed", "machine unreachable"),
+                               provider_state=None, consecutive_timeouts=0, config=CFG,
+                               consecutive_failures=3, guest_evidence="offline")
+        self.assertEqual(cls_idle.health, "SUSPECT")
+
+    def test_provider_failed_or_stopped_is_unavailable(self):
+        for pstate in ("failed", "stopped"):
+            cls = fm.classify(node(), fm.ProbeResult("failed", "x"), provider_state=pstate,
+                              consecutive_timeouts=1, config=CFG, consecutive_failures=1)
+            self.assertEqual(cls.health, "UNAVAILABLE")
+
+    def test_guest_alive_beats_stale_provider_down(self):
+        cls = fm.classify(node(), fm.ProbeResult("failed", "x"), provider_state="failed",
+                          consecutive_timeouts=0, config=CFG, consecutive_failures=9,
+                          guest_evidence="alive")
+        self.assertEqual(cls.health, "SUSPECT")
+
+    def test_auth_and_config_suspect_even_with_offline_evidence(self):
+        for cat in ("auth_failed", "config_error"):
+            cls = fm.classify(node(idle=False), fm.ProbeResult(cat), provider_state=None,
+                              consecutive_timeouts=0, config=CFG,
+                              consecutive_failures=9, guest_evidence="offline")
+            self.assertEqual(cls.health, "SUSPECT")
+
+    def test_idle_pause_then_resume_with_evidence(self):
+        cls = fm.classify(node(), fm.ProbeResult("timeout", "t"), provider_state=None,
+                          consecutive_timeouts=3, config=CFG, guest_evidence="offline")
+        self.assertEqual(cls.health, "SLEEPING")
+        prev = {"consecutive_failures": 3, "consecutive_timeouts": 3, "last_success_at": None}
+        row = fm.evaluate_node(node(), FakeProber("ok"), provider_state=None, prev=prev,
+                               config=CFG, source="test", now=NOW, guest_evidence="alive")
+        self.assertEqual(row["health_state"], "AVAILABLE")
+        self.assertEqual((row["consecutive_failures"], row["consecutive_timeouts"]), (0, 0))
+
+    def test_counters_tracked_per_category(self):
+        prev = {"consecutive_failures": 5, "consecutive_timeouts": 2, "last_success_at": None}
+        row_t = fm.evaluate_node(node(), FakeProber("timeout"), provider_state=None, prev=prev,
+                                 config=CFG, source="test", now=NOW)
+        self.assertEqual((row_t["consecutive_failures"], row_t["consecutive_timeouts"]), (6, 3))
+        row_f = fm.evaluate_node(node(), FakeProber("failed"), provider_state=None, prev=prev,
+                                 config=CFG, source="test", now=NOW)
+        self.assertEqual((row_f["consecutive_failures"], row_f["consecutive_timeouts"]), (6, 0))
+
+    def test_categorize_gateway_unreachable_preserves_detail(self):
+        r = fm.categorize_ssh(255, "", "channel 0: open failed: connect failed: machine unreachable", False)
+        self.assertEqual(r.category, "failed")
+        self.assertIn("machine unreachable", r.detail)
+
+    def test_fetch_tailscale_evidence_parsing_and_failures(self):
+        import json as _json
+        payload = {"Self": {"HostName": "controller", "Online": True},
+                   "Peer": {"k1": {"HostName": "instabox-warm-brook-3886", "Online": True},
+                            "k2": {"HostName": "instabox-quick-forest-3791", "Online": False}}}
+
+        class P:
+            returncode = 0
+            stdout = _json.dumps(payload)
+        ev = fm.fetch_tailscale_evidence(runner=lambda *a, **k: P())
+        self.assertEqual(ev["instabox-warm-brook-3886"], "alive")
+        self.assertEqual(ev["instabox-quick-forest-3791"], "offline")
+        self.assertEqual(ev["controller"], "alive")
+
+        class Bad:
+            returncode = 1
+            stdout = ""
+        self.assertEqual(fm.fetch_tailscale_evidence(runner=lambda *a, **k: Bad()), {})
+
+        def boom(*a, **k):
+            raise OSError("no tailscale")
+        self.assertEqual(fm.fetch_tailscale_evidence(runner=boom), {})
+
+
+class ResumeGapTests(unittest.TestCase):
+    def test_no_gap_when_wall_and_monotonic_advance_together(self):
+        self.assertEqual(fm.resume_gap_seconds(1000.0, 10.0, 1030.0, 40.0), 0.0)
+
+    def test_gap_detected_when_wall_jumps_beyond_monotonic(self):
+        gap = fm.resume_gap_seconds(1000.0, 10.0, 4600.0, 40.0)
+        self.assertAlmostEqual(gap, 3570.0)
+
+    def test_small_drift_below_threshold_is_not_a_resume(self):
+        self.assertEqual(fm.resume_gap_seconds(1000.0, 10.0, 1045.0, 40.0), 0.0)
+
+    def test_custom_threshold(self):
+        self.assertAlmostEqual(
+            fm.resume_gap_seconds(0.0, 0.0, 100.0, 10.0, threshold_s=30.0), 90.0)
+
+    def test_backward_wall_step_is_not_a_resume(self):
+        self.assertEqual(fm.resume_gap_seconds(2000.0, 10.0, 1000.0, 40.0), 0.0)
+
+    def test_loop_resume_gap_sandbox_pause_drift(self):
+        # guest frozen 1h: wall +3600, monotonic +30 -> drift triggers
+        self.assertAlmostEqual(fm.loop_resume_gap(1000.0, 10.0, 4600.0, 40.0), 3600.0)
+
+    def test_loop_resume_gap_process_stall(self):
+        # SIGSTOP-like: both clocks +200, no iteration ran -> stall triggers
+        self.assertAlmostEqual(fm.loop_resume_gap(1000.0, 10.0, 1200.0, 210.0), 200.0)
+
+    def test_loop_resume_gap_normal_iteration(self):
+        self.assertEqual(fm.loop_resume_gap(1000.0, 10.0, 1035.0, 45.0), 0.0)
 
 
 if __name__ == "__main__":

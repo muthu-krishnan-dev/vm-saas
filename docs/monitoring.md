@@ -42,18 +42,38 @@ Classification rules (pure function, unit-tested):
 - Disabled (`enabled=false` or lifecycle `DISABLED`) → `DISABLED`, never probed.
 - Maintenance mode / `MAINTENANCE` / `DRAINING` → `MAINTENANCE`, never probed.
 - Lifecycle `SLEEPING`, or provider state `paused/sleeping/suspended` → `SLEEPING`, **never probed**.
-- SSH timeout ×1–2 → `SUSPECT`; ×3+ → `SLEEPING` if the node may idle-pause
-  (probable sleep — probing stops; sleeping is not failure), else `UNAVAILABLE`.
-- Auth/config failures → `SUSPECT` forever (actionable config issue, never sleep).
-- Refused/DNS/other → `SUSPECT`, escalating to `UNAVAILABLE` at the threshold.
-- Unknown provider state stays `UNKNOWN` until a probe says otherwise.
+- **Management path ≠ VM availability** (real-VM finding, 2026-12-10/11): through
+  the InstaBox gateway, iptables-DROP and sshd-stop both surface as SSH category
+  `failed` (`machine unreachable`) while the guest stays alive. Repeated SSH
+  failures alone therefore **never** escalate to `UNAVAILABLE`. Counters:
+  `consecutive_failures` = consecutive non-`ok` probes (any category);
+  `consecutive_timeouts` = consecutive `timeout`-category probes only.
+- Auth/config failures → `SUSPECT` forever (actionable config issue, never sleep,
+  never `UNAVAILABLE` — no evidence overrides this).
+- Guest-alive independent evidence (e.g. passive Tailscale `Online`, opt-in
+  `--tailscale-evidence`) caps **any** SSH failure at `SUSPECT` with detail
+  recorded — the VM is up; only the SSH management path is broken.
+- SSH timeout ×1–2 → `SUSPECT`; ×3+ → `SLEEPING` (probable sleep, probing stops)
+  if the node may idle-pause; else `UNAVAILABLE` **only** with guest-offline
+  independent evidence, otherwise `SUSPECT` (availability unproven).
+- Refused/DNS/`failed` ×3+ → `UNAVAILABLE` only with guest-offline independent
+  evidence **and** idle-pause impossible; with idle-pause possible it stays
+  `SUSPECT` (pause vs failure indistinguishable). Provider state
+  `failed`/`stopped` is independent evidence → `UNAVAILABLE` on a failed probe
+  (unless guest-alive evidence contradicts it).
+- Unknown provider/evidence state stays `UNKNOWN`/`SUSPECT` until a probe plus
+  evidence says otherwise — uncertainty is never invented away.
 - Local-controller node → `AVAILABLE`/`BUSY` by lifecycle, `ssh_state=not_applicable`.
 
 Provider state is opt-in (`--provider-state`): read-only `instabox ls --json`
 (existing pattern from `scripts/lifecycle.py`), mapped by InstaBox id/name
-only when present; any failure leaves `unknown`. Partial API coverage is
-therefore conservative by construction. SSH probes are the only network
-traffic the monitor generates, and sleeping/excluded nodes generate none.
+only when present; any failure leaves `unknown`. Guest-liveness evidence is
+opt-in (`--tailscale-evidence`): passive `tailscale status --json` from the
+controller (control-plane view — sends no traffic to VMs, never wakes them),
+recorded as `metrics.guest_evidence` (`alive|offline`) and propagated into
+Phase E job evidence. Partial coverage is therefore conservative by
+construction. SSH probes are the only VM-directed network traffic the monitor
+generates, and sleeping/excluded nodes generate none.
 
 ## Checks, intervals, overhead
 
@@ -123,6 +143,57 @@ presented as current healthy status. Inspect staleness any time via
 - Registry DB unreachable: cycle aborts with an error before probing
   (targets unknown ⇒ nothing is probed).
 - SSH binary/key missing: per-node `config_error` classified `SUSPECT`, no retries storm.
+- Audit hardening (Phase D Part 2): single-instance flock (`state/monitor.lock`)
+  refuses a second loop; SIGTERM exits through the clean shutdown path;
+  registry/fetch failures fail the cycle (warn + backoff + continue) instead
+  of crashing the loop. `--no-probe` runs classify-only cycles with zero
+  network traffic — used for the controlled soak, since an SSH probe cannot
+  be guaranteed not to wake an idle-paused VM.
+
+## Pause/resume behaviour (pausable controller sandbox)
+
+The controller sandbox is itself an InstaBox VM and can be idle-paused for
+hours (verified 2026-12-10/11, Part X of `phase-a-b-report.md`: an in-sandbox
+scheduled wakeup due 18:20Z did not fire until the operator returned at
+01:17Z). Required behaviour, now implemented in the loop:
+
+- **While paused:** nothing runs; no observations are fabricated for the gap.
+  Latest rows simply go stale (`displayHealth=UNKNOWN` after `stale_after`),
+  never fake-healthy, so Phase E correctly creates no jobs from gap data.
+- **On wake:** the loop detects the freeze between iterations
+  (`fleet_monitor.loop_resume_gap`: wall-vs-monotonic drift for a true guest
+  freeze, or a wall-clock stall beyond any legitimate cycle+sleep), logs
+  `monitor: resume detected after ~Ns sandbox pause; running catch-up cycle`,
+  clears due-times, and runs one immediate full cycle with
+  `source=scheduler_catchup` in Neon — then resumes normal jittered/backed-off
+  scheduling from that point. No backfill, no burst beyond the existing
+  bounded `max_workers`, single-instance flock still held throughout.
+- **Verified live** by SIGSTOP/SIGCONT freeze test (100s freeze → resume log →
+  immediate 6-node catch-up cycle → clean continue/shutdown) plus unit tests
+  (`ResumeGapTests`); note SIGSTOP alone does not freeze the monotonic clock,
+  hence the stall criterion in addition to drift.
+- **Later phase (not yet implemented):** an *external* ping/heartbeat check
+  from the Phase G GCP coordinator **on the controller VM only** (Runner A,
+  later Runner B after failover) — the coordinator does not ping the fleet
+  VMs; fleet monitoring stays delegated to the controller, which reports via
+  Neon (`infra_monitoring`). If the controller heartbeat stops beyond a
+  threshold, the coordinator marks it paused/unknown, may wake it or fail
+  leadership over after lease expiry, and the resumed sandbox must then
+  re-validate its leadership before probing (avoid split-brain double
+  monitoring). Until then, `--active-controller` remains a manual,
+  single-operator assertion.
+
+## Operational validation (Phase D Part 2, 2026-12-10)
+
+Controlled `--no-probe` soak on Runner A (`--ssh-interval 15`): ~124 cycles
+over ~10.5 minutes, 6 targets (1 local, 1 disabled-skipped, 4 remote
+classify-only `UNKNOWN`), **0 probes attempted, 0 DB write failures**, first
+cycle 6 observations + 4 events then **zero** further observations/events
+(dedup verified live), ~47 MB RSS / ~0.3% CPU, second-instance start refused
+by the lock, graceful SIGTERM shutdown. The continuous loop is safe to run
+with default intervals; a supervised longer soak (24–72 h) is recommended
+before Phase E, and real SSH probing should only be enabled once provider
+state or operator approval makes waking a sleeping VM avoidable.
 
 ## Why no remediation in this phase
 

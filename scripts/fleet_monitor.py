@@ -14,9 +14,11 @@ Design choices (see docs/monitoring.md):
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import random
+import signal
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -52,6 +54,8 @@ class MonitorConfig:
     sleep_timeout_threshold: int = 3  # consecutive timeouts before SLEEPING/UNAVAILABLE
     stale_after: int = 900           # older than this, latest row is stale (not current)
     heartbeat_observation: int = 3600  # store an observation at least hourly even if unchanged
+    resume_gap_threshold: int = 60     # wall-vs-monotonic drift (s) treated as a sandbox pause/resume
+    resume_stall_threshold: int = 90   # wall gap (s) between loop iterations treated as a stall/resume
 
 
 @dataclass
@@ -105,8 +109,21 @@ def is_local_node(node: dict) -> bool:
 
 
 def classify(node: dict, probe: ProbeResult | None, *, provider_state: str | None,
-             consecutive_timeouts: int, config: MonitorConfig) -> Classification:
-    """Pure sleeping-aware classifier. `probe` is None when no probe ran yet."""
+             consecutive_timeouts: int, config: MonitorConfig,
+             guest_evidence: str | None = None,
+             consecutive_failures: int | None = None) -> Classification:
+    """Pure sleeping-aware classifier. `probe` is None when no probe ran yet.
+
+    Management connectivity (SSH) is deliberately separated from VM
+    availability: repeated SSH failures alone never prove a VM is down.
+    `UNAVAILABLE` requires independent evidence — provider state
+    failed/stopped, or guest offline evidence (e.g. passive Tailscale)
+    combined with repeated failures on a node that cannot idle-pause.
+    Guest-alive evidence caps any SSH failure at SUSPECT. Auth/config
+    failures are always SUSPECT. Without independent evidence the result
+    stays SUSPECT/UNKNOWN rather than inventing certainty.
+    `guest_evidence` is "alive", "offline", or None (unknown).
+    """
     lifecycle = str(node.get("lifecycleState") or "REGISTERED").upper()
     provider = str(provider_state or "unknown").strip().lower()
 
@@ -132,29 +149,48 @@ def classify(node: dict, probe: ProbeResult | None, *, provider_state: str | Non
     if probe.category == "ok":
         health = "BUSY" if lifecycle == "BUSY" else "AVAILABLE"
         return Classification(health, "ok", True, None, probe.detail or "ssh ok")
-    if probe.category == "timeout":
-        if consecutive_timeouts >= config.sleep_timeout_threshold:
-            if _idle_pause_possible(node):
-                return Classification("SLEEPING", "timeout", False, "timeout_probable_sleep",
-                                      f"{consecutive_timeouts} consecutive SSH timeouts and idle-pause is possible; "
-                                      "classified probable-sleeping, probing stopped (sleeping is not failure)")
-            return Classification("UNAVAILABLE", "timeout", True, "timeout",
-                                  f"{consecutive_timeouts} consecutive SSH timeouts")
-        return Classification("SUSPECT", "timeout", True, "timeout",
-                              f"ssh timeout ({consecutive_timeouts}/{config.sleep_timeout_threshold}); may be idle-paused")
     if probe.category == "auth_failed":
         return Classification("SUSPECT", "auth_failed", True, "auth_failed",
                               "ssh authentication failed; configuration/credential issue, not sleep")
     if probe.category == "config_error":
         return Classification("SUSPECT", "config_error", True, "config_error",
                               probe.detail or "local probe configuration error")
-    if probe.category == "refused":
-        health = "UNAVAILABLE" if consecutive_timeouts >= config.sleep_timeout_threshold else "SUSPECT"
-        return Classification(health, "refused", True, "refused",
-                              "ssh connection refused (host reachable, ssh not accepting)")
-    health = "UNAVAILABLE" if consecutive_timeouts >= config.sleep_timeout_threshold else "SUSPECT"
-    return Classification(health, probe.category, True, probe.category,
-                          probe.detail or f"ssh probe failed: {probe.category}")
+
+    failures = consecutive_timeouts if consecutive_failures is None else consecutive_failures
+    evidence = str(guest_evidence or "").strip().lower() or None
+    if evidence == "alive":
+        return Classification("SUSPECT", probe.category, True, probe.category,
+                              f"ssh {probe.category} but guest alive via independent evidence "
+                              f"(evidence={evidence}); management path only, VM availability "
+                              "not in question — not escalated")
+    if provider in ("failed", "stopped"):
+        return Classification("UNAVAILABLE", probe.category, True, probe.category,
+                              f"ssh {probe.category} with provider state={provider} "
+                              "(independent evidence of VM unavailability)")
+    if probe.category == "timeout":
+        if consecutive_timeouts >= config.sleep_timeout_threshold:
+            if _idle_pause_possible(node):
+                return Classification("SLEEPING", "timeout", False, "timeout_probable_sleep",
+                                      f"{consecutive_timeouts} consecutive SSH timeouts and idle-pause is possible; "
+                                      "classified probable-sleeping, probing stopped (sleeping is not failure)")
+            if evidence == "offline":
+                return Classification("UNAVAILABLE", "timeout", True, "timeout",
+                                      f"{consecutive_timeouts} consecutive SSH timeouts with guest offline "
+                                      "(independent evidence) and idle-pause not possible")
+            return Classification("SUSPECT", "timeout", True, "timeout",
+                                  f"{consecutive_timeouts} consecutive SSH timeouts but no independent "
+                                  "evidence of VM unavailability; availability unproven — not escalated")
+        return Classification("SUSPECT", "timeout", True, "timeout",
+                              f"ssh timeout ({consecutive_timeouts}/{config.sleep_timeout_threshold}); may be idle-paused")
+    if failures >= config.sleep_timeout_threshold and evidence == "offline" and not _idle_pause_possible(node):
+        return Classification("UNAVAILABLE", probe.category, True, probe.category,
+                              f"{failures} consecutive ssh {probe.category} failures with guest offline "
+                              "(independent evidence) and idle-pause not possible")
+    detail = probe.detail or f"ssh probe failed: {probe.category}"
+    if failures >= config.sleep_timeout_threshold:
+        detail += ("; repeated management-path failures do not by themselves prove VM "
+                   "unavailable (no independent guest/provider evidence)")
+    return Classification("SUSPECT", probe.category, True, probe.category, detail)
 
 
 def categorize_ssh(returncode: int, stdout: str, stderr: str, timed_out: bool) -> ProbeResult:
@@ -286,6 +322,43 @@ def parse_os_metrics(text: str) -> dict:
     return metrics
 
 
+def resume_gap_seconds(prev_wall_ts: float, prev_monotonic: float,
+                       wall_ts: float, monotonic: float,
+                       threshold_s: float = 60.0) -> float:
+    """Detect a sandbox pause/resume between loop iterations.
+
+    Wall time jumps forward while the sandbox is paused (idle-pause/max-run),
+    but the monotonic clock does not advance while frozen. A wall-clock delta
+    exceeding the monotonic delta by more than the threshold means the process
+    was frozen (provider pause, SIGSTOP, suspend) rather than merely sleeping.
+    Returns the excess gap in seconds, or 0.0 when no resume is detected.
+    """
+    gap = (wall_ts - prev_wall_ts) - (monotonic - prev_monotonic)
+    return float(gap) if gap > threshold_s else 0.0
+
+
+def loop_resume_gap(prev_wall_ts: float, prev_monotonic: float,
+                    wall_ts: float, monotonic: float,
+                    drift_threshold_s: float = 60.0, stall_threshold_s: float = 90.0) -> float:
+    """Combined resume detection for the monitor loop.
+
+    Sandbox pause (whole guest frozen): wall jumps, monotonic does not ->
+    drift criterion (resume_gap_seconds). Process stall (SIGSTOP/host load):
+    both clocks advance but no loop iteration ran for longer than any
+    legitimate cycle+sleep -> stall criterion on the wall gap alone.
+    Returns the approximate frozen/stall duration (wall delta) when a resume
+    is detected, else 0.0. False positives are benign: one logged catch-up
+    cycle with due-times cleared.
+    """
+    wall_delta = wall_ts - prev_wall_ts
+    if resume_gap_seconds(prev_wall_ts, prev_monotonic, wall_ts, monotonic,
+                          threshold_s=drift_threshold_s) > 0:
+        return float(wall_delta)
+    if wall_delta > stall_threshold_s:
+        return float(wall_delta)
+    return 0.0
+
+
 def compute_delay(interval: int, consecutive_failures: int, config: MonitorConfig,
                   rng: random.Random | None = None) -> float:
     rng = rng or random
@@ -328,19 +401,29 @@ def with_staleness(row: dict, now: datetime, config: MonitorConfig) -> dict:
 
 def evaluate_node(node: dict, prober, *, provider_state: str | None, prev: dict | None,
                   config: MonitorConfig, source: str, now: datetime,
-                  do_os: bool = False, do_runtime: bool = False) -> dict:
-    """Classify one node (probing only when allowed) into a latest-row dict."""
-    pre = classify(node, None, provider_state=provider_state, consecutive_timeouts=0, config=config)
+                  do_os: bool = False, do_runtime: bool = False, allow_probe: bool = True,
+                  guest_evidence: str | None = None) -> dict:
+    """Classify one node (probing only when allowed) into a latest-row dict.
+
+    allow_probe=False is classify-only mode: no network traffic at all, used
+    for safe soak/audit runs where waking a possibly-sleeping VM cannot be
+    ruled out.
+    """
+    pre = classify(node, None, provider_state=provider_state, consecutive_timeouts=0, config=config,
+                   guest_evidence=guest_evidence)
     probe: ProbeResult | None = None
     metrics: dict = {}
+    if guest_evidence:
+        metrics["guest_evidence"] = str(guest_evidence).strip().lower()
     runtime_state = "skipped"
-    if pre.probe_allowed:
+    if pre.probe_allowed and allow_probe:
         probe = prober.probe()
     prev_timeouts = int((prev or {}).get("consecutive_timeouts") or 0)
     prev_failures = int((prev or {}).get("consecutive_failures") or 0)
     timeouts = prev_timeouts + 1 if (probe and probe.category == "timeout") else 0
     failures = prev_failures + 1 if (probe and probe.category != "ok") else 0
-    cls = classify(node, probe, provider_state=provider_state, consecutive_timeouts=timeouts, config=config)
+    cls = classify(node, probe, provider_state=provider_state, consecutive_timeouts=timeouts,
+                   config=config, guest_evidence=guest_evidence, consecutive_failures=failures)
     if probe is not None and probe.category == "ok":
         if do_os and hasattr(prober, "collect_os_text"):
             metrics.update(parse_os_metrics(prober.collect_os_text()))
@@ -377,19 +460,25 @@ def evaluate_node(node: dict, prober, *, provider_state: str | None, prev: dict 
 
 def run_cycle(nodes: list[dict], prev_map: dict, config: MonitorConfig, *,
               prober_factory, provider_states: dict | None = None, source: str = "scheduler",
-              now: datetime | None = None, do_os: bool = False, do_runtime: bool = False) -> list[dict]:
+              now: datetime | None = None, do_os: bool = False, do_runtime: bool = False,
+              allow_probe: bool = True, guest_evidence: dict | None = None) -> list[dict]:
     """Evaluate due nodes with bounded concurrency. Excluded nodes still
     classify (no network) so their latest rows stay meaningful."""
     now = now or datetime.now(timezone.utc)
     provider_states = provider_states or {}
+    guest_evidence = guest_evidence or {}
 
     def work(node):
         prev = prev_map.get(node["nodeId"])
         pstate = provider_states.get((node.get("metadata") or {}).get("instabox_id")) \
             or provider_states.get((node.get("metadata") or {}).get("instabox_name")) \
             or provider_states.get(node["nodeId"])
+        evidence = guest_evidence.get((node.get("metadata") or {}).get("instabox_id")) \
+            or guest_evidence.get((node.get("metadata") or {}).get("instabox_name")) \
+            or guest_evidence.get(node["nodeId"])
         return evaluate_node(node, prober_factory(node), provider_state=pstate, prev=prev,
-                             config=config, source=source, now=now, do_os=do_os, do_runtime=do_runtime)
+                             config=config, source=source, now=now, do_os=do_os, do_runtime=do_runtime,
+                             allow_probe=allow_probe, guest_evidence=evidence)
 
     with ThreadPoolExecutor(max_workers=max(1, config.max_workers)) as pool:
         return list(pool.map(work, nodes))
@@ -425,6 +514,42 @@ def fetch_provider_states(runner=subprocess.run, timeout: int = 30) -> dict:
                 out[str(m["id"])] = state
             if m.get("name"):
                 out[str(m["name"])] = state
+    return out
+
+
+def fetch_tailscale_evidence(runner=subprocess.run, timeout: int = 10) -> dict:
+    """Passive guest-liveness evidence from the local Tailscale daemon.
+
+    Reads `tailscale status --json` (control-plane view; sends no traffic to
+    the VMs and never wakes them). Returns {hostname: "alive"|"offline"} for
+    Self + Peers. Any failure -> {} (evidence unknown, classifier stays
+    conservative). Tailscale Online is a proxy with some lag — it can prove
+    a guest is alive, and (combined with repeated failures) support offline
+    conclusions, never the reverse certainty of provider state.
+    """
+    try:
+        proc = runner(["tailscale", "status", "--json"], capture_output=True, text=True,
+                      timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    if proc.returncode != 0:
+        return {}
+    try:
+        data = json.loads(proc.stdout or "")
+    except json.JSONDecodeError:
+        return {}
+    peers = []
+    if isinstance(data, dict):
+        if isinstance(data.get("Self"), dict):
+            peers.append(data["Self"])
+        if isinstance(data.get("Peer"), dict):
+            peers.extend(p for p in data["Peer"].values() if isinstance(p, dict))
+    out: dict = {}
+    for p in peers:
+        host = str(p.get("HostName") or "").strip()
+        if not host:
+            continue
+        out[host] = "alive" if p.get("Online") else "offline"
     return out
 
 
@@ -526,3 +651,36 @@ class MonitoringStore:
 def target_nodes(nodes: list[dict]) -> list[dict]:
     """Daemon targets: registered, non-deleted nodes (exclusions classify without probing)."""
     return [n for n in nodes if not n.get("deletedAt") and str(n.get("lifecycleState") or "").upper() != "DEREGISTERED"]
+
+
+def acquire_single_instance_lock(path: Path | None = None):
+    """Exclusive non-blocking flock; returns the open fd (keep it alive).
+
+    Prevents two monitor loops accidentally running on the same controller.
+    Raises MonitorError when another process already holds the lock.
+    """
+    lock_path = Path(path) if path else ROOT / "state" / "monitor.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise MonitorError(
+            f"another monitor process appears to be running (lock: {lock_path}); refusing to start a second loop")
+    return fd
+
+
+def release_single_instance_lock(fd: int) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def install_sigterm_handler() -> None:
+    """Turn SIGTERM (systemd/supervisor stop) into KeyboardInterrupt so the
+    loop exits through its normal finally/close path."""
+    def _handler(signum, frame):  # noqa: ARG001
+        raise KeyboardInterrupt("SIGTERM received")
+    signal.signal(signal.SIGTERM, _handler)

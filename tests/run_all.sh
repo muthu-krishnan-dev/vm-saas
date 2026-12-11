@@ -9,10 +9,18 @@ python3 tests/test_infra_inventory.py
 python3 tests/test_remove_ssh_host.py
 python3 tests/test_infra_sync_defaults.py
 python3 tests/test_fleet_monitor.py
+python3 tests/test_recovery.py
+python3 tests/test_recovery_executor.py
 if [ "${INFRA_REGISTRY_INTEGRATION_TEST:-}" = "1" ]; then
   python3 tests/test_infra_registry_integration.py
 else
   echo "SKIP integration: set INFRA_REGISTRY_INTEGRATION_TEST=1 (requires disposable DB/schema)"
+fi
+if [ "${INFRA_RECOVERY_E2E_TEST:-}" = "1" ]; then
+  python3 tests/test_recovery_e2e_integration.py
+  python3 tests/test_recovery_executor_e2e_integration.py
+else
+  echo "SKIP recovery-e2e: set INFRA_RECOVERY_E2E_TEST=1 (requires disposable DB/schema)"
 fi
 ./tests/test_inventory_graph.sh
 ./tests/test_syntax.sh

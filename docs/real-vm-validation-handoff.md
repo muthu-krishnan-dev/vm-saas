@@ -1,0 +1,195 @@
+# Real-VM Monitoring Validation — Consolidated Handoff for Analysis
+
+**Purpose:** single-file record of everything monitored, every test performed, the exact techniques used, and the results — so another agent/operator can analyse the work without reconstructing it from chat or multiple reports. Detailed phase history remains in `docs/phase-a-b-report.md` (Parts I–X); this file consolidates the real-VM validation segment (2026-12-10 → 2026-12-11, UTC).
+
+**Hard constraints honoured throughout:** SSH/Tailscale only — **no InstaBox CLI/SDK commands were run** (operator instruction). `worker_mgmt` (Runner A) used as controller only, never paused/stopped/woken as a target. `vm_lin` (Runner B/standby) never contacted — it has an unresolved lifecycle inconsistency (`DISABLED` but `enabled=true`, `schedulingEligible=true`). Only **one** remote VM was ever disrupted at a time: `warm_brook`. No Ansible remediation executed. No recovery jobs claimed/executed manually. No commits/pushes.
+
+---
+
+## 1. Repository and code state
+
+- Repo: `/data/home/infra-management`, branch `development`, HEAD `97a09df` (local ahead of remote by 3 commits: `101a41a` monitoring core, `666fbff` registry, `97a09df` docs). Push pending operator approval.
+- All Phase D Part 2 / Phase E / validation work below is **uncommitted working-tree state**:
+  - Modified: `Makefile`, `docs/monitoring.md`, `docs/phase-a-b-report.md`, `scripts/fleet_monitor.py`, `scripts/infra.py`, `tests/run_all.sh`, `tests/test_fleet_monitor.py`
+  - Untracked/new: `db/control_migrations/001_recovery_jobs.sql`, `docs/recovery.md`, `scripts/recovery_executor.py`, `scripts/recovery_jobs.py`, `scripts/recovery_policy.py`, `tests/test_recovery.py`, `tests/test_recovery_e2e_integration.py`, `tests/test_recovery_executor.py`, `tests/test_recovery_executor_e2e_integration.py`, and this file.
+- Full suite: `./tests/run_all.sh` → **PASS all tests** (re-run after the last change, 2026-12-11). Recovery disposable-schema E2E now runs under `INFRA_RECOVERY_E2E_TEST=1` (§14/§15, local disposable PostgreSQL); the registry DB integration suite (`INFRA_REGISTRY_INTEGRATION_TEST=1`) is still opt-in and not run this segment.
+- Secrets (`secrets/*.env`, SSH keys) and generated inventory (`inventory/generated/`) verified gitignored/untracked. Inventory freshness: registry version 18, in-sync, 0 pending outbox.
+
+### Fleet (registry ground truth)
+
+| Node | Lifecycle | Role in this validation |
+|---|---|---|
+| `worker_mgmt` | REGISTERED | Runner A / controller (this sandbox, host `instabox-linux-workspace`) |
+| `warm_brook` | REGISTERED | **Selected test target** (only VM disrupted) |
+| `quick_forest`, `brave_galaxy`, `sleepy_crane` | REGISTERED | Not probed in this segment (avoid waking; no need) |
+| `vm_lin` | DISABLED (+ inconsistent enabled/scheduling flags) | Runner B — never contacted |
+
+Neon schemas: `infra_registry` (inventory source of truth), `infra_monitoring` (`node_health_latest`, `health_observations`, `health_state_events`), `infra_control` (`recovery_jobs`, execution leases). Monitoring runtime role has SELECT/INSERT/UPDATE only (DELETE denied).
+
+## 2. Techniques used
+
+### 2.1 SSH-way probing (primary channel)
+
+- `monitor check --node warm_brook [--os --runtime]` via `scripts/infra.py` (loads `secrets/neon-registry.env` + `secrets/neon-monitoring.env`): bounded OpenSSH probe (`true`, ConnectTimeout 10s), optional OS metrics (`free`/`df`/`loadavg` parse) and Docker runtime (`docker version`) as separate execs. Results classified by the pure `classify()` in `scripts/fleet_monitor.py` and persisted to Neon (latest row + deduped observation + state-change event).
+- Direct read-only SSH for workload checks: `ssh -p 2222 -i secrets/ssh/automation_ed25519 ibssh_eg5pfpqgnskg2tv65okadea54u@ssh.instabox.sh` (details from registry `node get warm_brook`; BatchMode, known_hosts pinned).
+
+### 2.2 Passive Tailscale observation (independent off/sleep witness)
+
+- `tailscale status --json` from Runner A, filtered to `HostName=instabox-warm-brook-3886`, reading `Online` + `LastSeen`. **No `tailscale ping`** (active traffic avoided) and no SSH while observing off/sleep states — because SSH to an idle-paused VM wakes it, SSH cannot prove a VM *stayed* asleep. Key limitation found: Tailscale `Online` is a coarse proxy (lag up to ~30s, `LastSeen` sometimes epoch/stale for online nodes).
+
+### 2.3 DB-only reads and Phase E evaluation
+
+- `monitor status` / `monitor node warm_brook`, `recovery status|jobs|evaluate` — Neon reads/writes only, zero VM contact. `recovery evaluate` applies the pure policy (`scripts/recovery_policy.py`): job only for fresh (≤900s) `UNAVAILABLE` with ≥3 consecutive failures on enabled/eligible/operational nodes; sleeping/probable-sleep, SUSPECT, UNKNOWN, stale, MAINTENANCE, DISABLED always excluded. Jobs queue: `infra_control.recovery_jobs`, one active job per (node,type) enforced by partial unique index; claiming is lease-guarded (`FOR UPDATE SKIP LOCKED`). **No real job was ever executed** (minimal simulation-only executor added later — see §15).
+
+### 2.4 Disruption techniques (all reversible-by-construction, `warm_brook` only)
+
+1. **Guest poweroff:** `sudo systemctl poweroff` via SSH (sudo verified passwordless first). Provider state becomes `stopped`.
+2. **iptables DROP with detached auto-revert (Option 1):** arm first — `setsid bash -c 'sleep 300; sudo /usr/sbin/iptables -D INPUT -p tcp --dport 22 -j DROP' &` — **then** in a separate session `sudo /usr/sbin/iptables -A INPUT -p tcp --dport 22 -j DROP`. Lesson learned the hard way: the guest user `PATH` lacks sbin, so a first sleeper using `$(command -v iptables)` would have silently failed; caught by precheck, killed, re-armed with the explicit path **before** any rule was added. The sleeper survives SSH session death and guarantees self-recovery even if the operator/VM connection is lost.
+3. **sshd stop with delayed restart:** arm `sleep 240; sudo systemctl start ssh` detached, then `sudo systemctl stop ssh`. (Tailscale SSH would also survive an sshd stop — different server — but was not needed.)
+4. **Flap cycles:** repeated DROP→auto-revert→recover cycles to verify counter resets.
+5. **SIGSTOP freeze simulation (for §6):** `kill -STOP`/`kill -CONT` on the monitor loop process to simulate a frozen controller without pausing the sandbox.
+
+### 2.5 Long idle watch
+
+Leave the VM completely untouched; poll **only** passive Tailscale at intervals (scheduled wakeups); at most one SSH wake attempt after an offline transition.
+
+## 3. Tests performed and results (all UTC)
+
+### Test A — Normal operation (`warm_brook`) — PASS
+- 2026-12-10T16:04:57Z `monitor check --os --runtime` → `AVAILABLE`, SSH ok, runtime ok (Docker 29.8.2; RAM 478/7964 MB; root 34%). Persisted obs 11 + event.
+- Direct SSH workload check: hostname `instabox-warm-brook-3886`, uptime 7h00, load 0.00, **zero Docker containers** → safe target. Tailscale Online=True corroborated.
+
+### Test B — Automatic idle pause, first attempt — INCONCLUSIVE (≤36 min)
+- Left untouched after last SSH 16:06:42Z; passive Tailscale still Online=True at 16:35Z and 16:42:40Z (~36 min). No transition captured; threshold not yet reached or timer only counts provider-visible activity.
+
+### Test C — Intentional off via SSH `poweroff` (operator-approved) — PASS as off-test
+- Precheck 16:42:47Z (sudo OK, still zero containers, uptime 7h32). `poweroff` issued 16:46:02Z → Tailscale Online=False detected **16:46:34Z** (~30s). Neon latest went stale → display `UNKNOWN` (correct, not failure). `recovery evaluate` → 0 jobs (stale).
+
+### Test D — Resume after poweroff — SSH wake REFUTED; dashboard start PASS
+- One SSH attempt 16:50:15Z refused by the gateway: `channel 0: open failed: administratively prohibited: machine ... is stopped; start it in the instabox dashboard` → `SUSPECT`/`failed`, obs 12 persisted. Tailscale stayed offline.
+- Operator started VM from dashboard (~16:56Z). Tailscale Online=True 16:56:54Z; `monitor check --os --runtime` 16:57:11Z → `AVAILABLE`, counters 0/0, obs 13. No second SSH attempt was made against the stopped VM (gateway message was conclusive).
+- **Conclusion:** `poweroff` = provider `stopped` = dashboard-only recovery. Wrong primitive for pause simulation — hence Option 1 below.
+
+### S1 — iptables DROP 22 (300s auto-revert) — PASS
+- Rule added 17:18:24Z. Tailscale Online=True throughout (guest alive; only SSH path down).
+- Monitor checks ×3 (17:19:01/17:19:41/17:20:20Z): `SUSPECT`/`failed`, consec_fail 1→3, **consec_timeout stayed 0**. Evaluate → created 0 (`health is SUSPECT, not UNAVAILABLE`).
+- Auto-revert fired ~17:23:13Z; check 17:24:52Z → `AVAILABLE`, counters reset (obs 15).
+
+### S2 — sshd stop (240s delayed restart) — PASS
+- Stopped 17:27:43Z; Tailscale Online=True. Checks ×3: `SUSPECT`/`failed`, detail `machine unreachable`, timeouts 0. Evaluate → 0 jobs, jobs table empty. Auto-restart → `AVAILABLE` 17:32:28Z (obs 17).
+
+### S3 — DROP flap ×2 (120s auto-revert) — PASS
+- Cycle 1: SUSPECT(17:35:12Z, obs 18) → AVAILABLE(17:37:42Z, obs 19). Cycle 2: SUSPECT(17:37:51Z, obs 20) → AVAILABLE(17:40:21Z, obs 21). Counters reset cleanly each cycle.
+
+### S4 — Long idle watch — PASS (belated poll; see §5)
+- Last SSH activity 17:40:18Z. Tailscale `LastSeen` froze at **18:11:55.1Z** = **31m37s** later → provider idle-pause. VM remained paused/offline ~7h.
+- Belated single SSH wake attempt 2026-12-11T01:19:19Z → success in **~7s**, `AVAILABLE` (obs 22 01:19:22Z), full OS/runtime check `AVAILABLE` (obs 23 01:19:34Z, Docker 29.8.2, counters 0). Guest boot 2026-12-10T16:55Z with **uptime frozen at 1:16** — paused time excluded (CLOCK_BOOTTIME), proving suspend-style pause, not reboot. Tailscale Online=True after wake.
+- **Idle-pause threshold ≈30 min of SSH-visible inactivity: VERIFIED. SSH-wakes-self-paused: VERIFIED.**
+
+### Post-test restore checks
+- After the §6 freeze test, classify-only (`--no-probe`) rows (e.g. obs 28 `UNKNOWN`) overwrote latest; restored truth with a real `monitor check --os --runtime` at 2026-12-11T03:58:49Z → `AVAILABLE` (obs 30, counters 0). Connection was fast (VM was awake or SSH-woke it).
+
+## 4. Phase E live results
+
+`recovery evaluate` was run against real data after every scenario. **Created jobs: 0, every time**, with correct reasons: `warm_brook` skipped as stale / `SUSPECT, not UNAVAILABLE` / `AVAILABLE, not UNAVAILABLE`; `vm_lin` skipped `excluded lifecycle/maintenance: DISABLED`; untouched fleet skipped as stale. `infra_control.recovery_jobs` remained empty; nothing claimed/executed.
+
+This validates exclusions live but **not** job creation. Root cause is §7.
+
+## 5. The observer-environment problem and pause/resume behaviour
+
+The S4 polls (scheduled wakeups 18:20Z, ~19:00Z, ~19:40Z on 2026-12-10) **never fired**: the 18:20:44Z wakeup was still pending when the operator returned at 2026-12-11T01:17Z (cancelled then). Cause: the controller sandbox (`worker_mgmt`) is itself an InstaBox VM subject to the same idle-pause — **timers scheduled inside a paused sandbox cannot fire while it is paused**. Neon has no observations 17:40:21Z → 01:19:22Z; staleness correctly degraded display health to `UNKNOWN`.
+
+**Implemented fix (monitor loop, `scripts/fleet_monitor.py` + `scripts/infra.py`):** on each iteration the loop compares wall vs monotonic deltas (`loop_resume_gap`):
+- *Sandbox pause:* wall jumps, monotonic frozen → drift criterion.
+- *Process stall (SIGSTOP-like):* both clocks advance but no iteration ran → stall criterion (wall gap > 90s; note a plain SIGSTOP does not freeze monotonic — the first live test exposed this and motivated the stall criterion).
+- On detection: log `resume detected after ~Ns sandbox pause; running catch-up cycle`, clear due-times, run one immediate full cycle with `source=scheduler_catchup`, then resume normal jittered scheduling. **No backfill** for the paused gap; flock held throughout; no fake-healthy rows (stale→UNKNOWN while paused).
+- Verified: 8 new unit tests (`ResumeGapTests`, 36 monitoring tests total) + full suite PASS + live SIGSTOP 100s freeze → resume log → immediate 6-node catch-up cycle → clean SIGTERM exit.
+
+**Later-phase external check (operator-confirmed scope):** the Phase G GCP coordinator will ping/heartbeat **the controller VM only** (Runner A; Runner B only after failover) — *not* the fleet VMs. Fleet monitoring stays delegated to the controller and reported via Neon. If controller heartbeat stops beyond threshold: mark paused/unknown, wake it or fail leadership over after lease expiry; a resumed sandbox must re-validate leadership before probing (no split-brain).
+
+## 6. Verified vs uncertain InstaBox behaviour
+
+| Behaviour | Status | Evidence |
+|---|---|---|
+| Idle-pause after ~30 min inactivity | **Verified** | Tailscale LastSeen 18:11:55Z, 31m37s after last SSH 17:40:18Z; frozen uptime 1:16 |
+| SSH wakes self-paused VM | **Verified** | 01:19:19Z attempt, AVAILABLE in ~7s |
+| Guest `poweroff` → provider `stopped`, SSH refused, dashboard start required | **Verified** | Gateway `administratively prohibited ... is stopped; start it in the instabox dashboard` |
+| Guest suspend-to-RAM available | **Refuted on this VM** | `/sys/power/state` = `disk` only; no `mem`, no `rtcwake` (hibernate would also power off) |
+| Paused time excluded from uptime/session budget | **Verified (uptime)** | boot 16:55Z, uptime 1:16 at 01:19Z next day |
+| Exact idle threshold constant (30:00?) / what counts as activity | Uncertain | ~31m37s observed incl. Tailscale lag; earlier ≤36 min watch saw no transition (activity definition unclear) |
+| ~8h max-run session + cooldown length | Uncertain | Local policy default 480m (`policy/vms.yml`); provider `maxRunMinutes`/`cooldownUntil` fields exist in `scripts/lifecycle.py` but were not read live (no-CLI direction); active guest time never approached 8h in these tests |
+| Provider state for all 6 VMs under current credentials | Not queried | CLI forbidden in this segment; Neon `provider_state` remains `unknown`; Tailscale used as proxy |
+| Manual pause/stop/resume operations | Documented, not executed | `scripts/lifecycle.py:375` mapping paused→wake, suspended→resume, stopped→start; `inventory/instabox_dynamic.py:13` SSH-wake semantics — both consistent with live results |
+
+## 7. Key classifier finding (affects Phase E/H)
+
+Through the InstaBox gateway, **both** iptables-DROP and sshd-stop surfaced as SSH category `failed` (`machine unreachable`) with `consecutive_timeouts=0` — never `timeout`. In current code (`classify()` escalates on timeouts; refused/failed threshold check also keys on timeouts):
+
+- The timeout ladder (×1–2 SUSPECT → ×3 probable-SLEEPING for idle-pause-possible nodes) **cannot trigger via this gateway path**.
+- Failed/refused results stay `SUSPECT` forever, never `UNAVAILABLE` → **Phase E can never create a job from gateway-mediated failures**, regardless of repeats.
+- This contradicts `docs/monitoring.md` ("Refused/DNS/other → SUSPECT, escalating to UNAVAILABLE at the threshold").
+
+**Recommended fix (next work):** decide deliberately — escalate on `consecutive_failures` for failed/refused categories, and/or map gateway `machine unreachable`/timeout details into the timeout category — with unit tests, then re-run S1/S2 expecting `UNAVAILABLE` at ×3, exactly one deduped job on repeated evaluate, and a lease-guarded claim (never execute until Phase H).
+
+## 8. Current state (refreshed 2026-12-11T16:54Z, after §13 fix + §14 E2E + §15 Phase H)
+
+- `warm_brook` latest: `AVAILABLE` obs 34 at 05:07:11Z, counters 0 — stale (display `UNKNOWN` at 16:54Z, correct; no loop running to refresh). Tailscale **Online=False at 16:54Z** — self-paused again (untouched since 05:07Z; ~30-min idle-pause, §3 S4); a single SSH wakes it (verified behaviour). Recent sequence: obs 31 SUSPECT (S1′ DROP) → obs 32 AVAILABLE (05:01:27Z) → obs 33 SUSPECT (S2′ sshd-stop) → obs 34 AVAILABLE (05:07:11Z). Segment since then (classifier fix, Phase E/H E2E) touched no VMs.
+- Recovery jobs: **none** (table empty at 05:44Z). Monitor loop: **not running** (lock free, no systemd — deliberate: fleet-wide SSH loop without provider-state-first gating would wake idle-paused VMs every cycle; in-sandbox scheduling also pause-prone per §5).
+- Classifier: evidence-gated fix (§13) implemented, unit-tested, and live-validated. Nothing committed or pushed. `vm_lin` untouched, inconsistency unresolved.
+
+## 9. Limitations
+
+Single test VM; Tailscale is a coarse/laggy witness; idle threshold measured once (S4) with an earlier inconclusive ≤36 min watch; 8h/cooldown never triggered; job-creation path resolved later (§13 classifier fix, §14 disposable E2E — live creation correctly still 0 by exclusion); classify-only test rows polluted latest state once (restored, obs 28→30); registry DB integration suite still not run on disposable schema (§14 covers recovery flows only).
+
+## 10. Next milestones
+
+1. **Classifier fix (§7)** — DONE (§13 evidence-gated classification + live S1′/S2′ re-validation; S1/S2 correctly stay SUSPECT). Remaining from original item: first *live* deduped job still pending trustworthy UNAVAILABLE evidence (disposable E2E §14 proved creation/dedup/claim).
+2. **Phase H:** recovery executor (lease-held claim → RUNNING → operator-approved actions → SUCCEEDED/FAILED + post-recovery verification). Prereq: safe stopped-VM resume path (provider API/dashboard, operator-approved).
+3. **Phase G:** always-on GCP coordinator heartbeat/leadership for the controller VM only (§5), replacing manual `--active-controller`.
+4. **Phase F (operational):** commit/push decision, Runner B pull/verification, `vm_lin` lifecycle decision, retention + supervision choices.
+
+## 11. Reproduction cheat-sheet (no secret values)
+
+```bash
+# env (never commit): secrets/neon-registry.env, secrets/neon-monitoring.env, secrets/neon-lease.env
+set -a; . secrets/neon-registry.env; . secrets/neon-monitoring.env; . secrets/neon-lease.env; set +a
+
+python3 scripts/infra.py monitor check --node warm_brook --os --runtime   # Test A style probe
+python3 scripts/infra.py monitor check --node warm_brook --tailscale-evidence  # + passive guest-liveness evidence (§13)
+python3 scripts/infra.py monitor node warm_brook                          # latest + observations (DB only)
+python3 scripts/infra.py recovery evaluate                                # Phase E policy (never claim/execute yet)
+tailscale status --json | <filter HostName=instabox-warm-brook-3886>      # passive Online/LastSeen
+
+# Option-1 disruption (arm FIRST, verify sleeper, then add rule):
+ssh ...warm_brook... "setsid bash -c 'sleep 300; sudo /usr/sbin/iptables -D INPUT -p tcp --dport 22 -j DROP' </dev/null >/dev/null 2>&1 &"
+ssh ...warm_brook... "sudo /usr/sbin/iptables -A INPUT -p tcp --dport 22 -j DROP"
+
+./tests/run_all.sh                                                        # full suite
+```
+
+## 12. Open questions for the operator
+
+1. Approve the §7 classifier fix direction (failures-based escalation vs gateway-detail remapping)?
+2. `vm_lin`: resolve `DISABLED` vs enabled/scheduling-eligible inconsistency, and Runner B pull once push is approved?
+3. Supervision for the monitor loop (none / systemd timer) once provider-state-first or single-node probing is approved?
+4. Commit/push the current working tree (Phase D Part 2 + E + validation fixes)?
+
+## 13. Classifier fix and live re-validation (2026-12-11, addendum)
+
+**Root cause:** the classifier keyed `UNAVAILABLE` escalation on `consecutive_timeouts`, but gateway-mediated failures (DROP/sshd-stop) categorise as `failed` with timeouts=0 — while `docs/monitoring.md` claimed refused/other escalated at threshold. Fixed deliberately, **without** blindly escalating SSH failures:
+
+- `classify()` now takes `guest_evidence` (`alive|offline|None`) + `consecutive_failures`. Rules: guest-alive caps any failure at `SUSPECT`; auth/config always `SUSPECT`; provider `failed`/`stopped` → `UNAVAILABLE` (independent evidence, unless guest-alive contradicts); timeout×3 → `SLEEPING` probable if idle-pause possible, else `UNAVAILABLE` only with guest-offline evidence (unknown evidence → `SUSPECT` unproven); refused/dns/`failed`×3 → `UNAVAILABLE` only with offline evidence + idle-pause impossible. Counters documented: failures = consecutive non-ok (any category), timeouts = consecutive timeout-category only.
+- New passive `fetch_tailscale_evidence()` (`tailscale status --json`, no VM traffic) + opt-in `--tailscale-evidence` on `monitor check`/`monitor run`; evidence stored in `metrics.guest_evidence` and propagated into Phase E job evidence (`provider_state`, `guest_evidence`). Phase E logic otherwise unchanged (UNAVAILABLE + ≥3 + fresh + exclusions + dedup/cooldown/lease intact).
+- Tests: 11 new evidence tests (monitor suite 47, recovery 14 incl. guest-alive-never-creates + evidence propagation), `./tests/run_all.sh` **PASS all tests**. `docs/monitoring.md` discrepancy rewritten.
+- **Live re-validation (operator-approved, `warm_brook` only, timestamps UTC):** S1′ DROP (300s verified auto-revert): 3 evidenced checks `SUSPECT`/`failed` evidence=alive (04:55–04:56Z), 4th unevidenced check `SUSPECT` consec_fail=4 with "do not by themselves prove VM unavailable", evaluate created=0, auto-revert → `AVAILABLE` 05:01:25Z. S2′ sshd-stop (240s verified delayed restart): 3 evidenced checks `SUSPECT` evidence=alive (05:03Z), evaluate=0 jobs, restart → `AVAILABLE` 05:07:11Z. SSH-only failure is now distinguished from VM failure live.
+- **Can Phase E safely create NODE_RECOVERY now?** Yes — *when the classifier can honestly reach* `UNAVAILABLE`: provider failed/stopped, or offline-evidence + repeated failures + idle-pause impossible, each + ≥3 consecutive failures + fresh ≤900s. SSH-only failures (blocked/stopped-sshd/gateway-unreachable) can never reach it. Remaining blockers before Phase H: executor itself, safe stopped-VM resume path, Phase G leadership (controller-VM-only heartbeat), `vm_lin` decision, retention/supervision, commit/push approval.
+
+## 14. Phase E end-to-end DB validation (2026-12-11, addendum)
+
+Disposable-schema E2E (`tests/test_recovery_e2e_integration.py`, gated by `INFRA_RECOVERY_E2E_TEST=1`, wired into `run_all.sh`): creates random `e2e_reg/mon/ctl_*` schemas (refuses live names), applies all migrations, registers synthetic nodes, inserts synthetic latest evidence, then verifies: eligible UNAVAILABLE+offline evidence → exactly one `NODE_RECOVERY` job via the real CLI (`recovery evaluate` with disposable schema args) with evidence persisted (`guest_evidence`, failure count); repeated evaluate → no duplicate (cooldown + partial-index dedup); `guest_evidence=alive` + 5 failures → skip; stale/disabled/ineligible → skip; store-level claim with valid generation → CLAIMED (attempts/generation/expiry recorded), second claim → None (no steal), expired claim → recovered + re-claimed (attempts=2, new generation), never executed. Lease *acquire* itself is not exercised against disposable schema (`lease.py` hardcodes live `infra_control`); generation fencing is verified at claim layer, acquire covered by lease suite.
+
+**Bug found and fixed by this E2E:** `RecoveryJobsStore` connections were not commit-safe — `registry.connect` uses autocommit=False, its `conn.transaction()` blocks became savepoints inside an outer implicit transaction, and CLI `close()` rolled back every insert (RETURNING row visible, then gone; sequence advanced). Invisible in live smokes because evaluate had always created 0 jobs. Fix mirrors `MonitoringStore`: enable autocommit on the dedicated store connection, keep explicit transactions for writes (`scripts/recovery_jobs.py`). Note Neon runtime roles cannot CREATE schemas (`has_database_privilege=false`), so E2E ran against a disposable local PostgreSQL (docker `postgres:16-alpine`, removed after); live schemas verified untouched (recovery table empty, no e2e nodes). Full suite with E2E wired in: **PASS all tests**.
+
+## 15. Phase H minimal executor (2026-12-11, addendum)
+
+`scripts/recovery_executor.py` (new) + fenced transitions in `scripts/recovery_jobs.py` (`mark_running`, `finish_job`, `retry_job` — all fenced on claimed_by+lease_generation; attempts counted at claim as before) + CLI `infra.py recovery execute --active-controller --simulation [--max-attempts N]` (simulation flag required; lease-guarded like claim; verifier re-reads latest monitoring row via `MonitoringStore`, requires fresh AVAILABLE/BUSY). Behaviour: revalidate before action (fresh ≤900s evidence, UNAVAILABLE, ≥3 failures, independent evidence, never guest-alive) → RUNNING → NOOP action → verification → SUCCEEDED, else bounded retry to PENDING (default max 3 attempts) → terminal FAILED with `MANUAL_INTERVENTION_REQUIRED` + `result.manual_intervention=true`; unknown actions and `requires_manual_intervention` results are terminal manual immediately; fencing loss changes nothing and runs no action. Nothing powers off/reboots/wakes; SSH failure alone never proves stopped. Tests: 12 unit (`tests/test_recovery_executor.py`) + disposable-PG E2E (`tests/test_recovery_executor_e2e_integration.py`: success, fencing, failure→retry→manual, manual-action, verification retry, stale revalidation; final SUCCEEDED=3/FAILED=3 persisted with timestamps/results/errors); full suite with E2E enabled **PASS all tests**; live Neon untouched (recovery table empty, disposable container removed). Remaining before real execution: operator-approved real action set + stopped-VM resume path, Phase G leadership, `vm_lin` decision, retention/supervision, commit/push approval. Current fleet state unchanged from §8 refresh except timestamps (no loop running; VMs untouched this segment).

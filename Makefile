@@ -5,7 +5,7 @@ TTL ?= 3600
 OWNER_ENV ?= secrets/neon-owner.env
 REGISTRY_ENV ?= secrets/neon-registry.env
 
-.PHONY: help list keys ping inspect wake plan apply lease lease-release lease-list refresh-certs connectivity syntax static-list static-ping static-inspect registry-migrate registry-role registry-import inventory-sync inventory-pull inventory-fresh inventory-validate inventory-diff inventory-status node-list monitoring-migrate monitoring-role monitor-status
+.PHONY: help list keys ping inspect wake plan apply lease lease-release lease-list refresh-certs connectivity syntax static-list static-ping static-inspect registry-migrate registry-role registry-import inventory-sync inventory-pull inventory-fresh inventory-validate inventory-diff inventory-status node-list monitoring-migrate monitoring-role monitor-status recovery-migrate recovery-status
 
 help:
 >@printf '%s\n' \
@@ -35,7 +35,9 @@ help:
 >  'make node-list       - list nodes from the registry' \
 >  'make monitoring-migrate - apply infra_monitoring migrations (owner DB URL)' \
 >  'make monitoring-role - create the least-privilege monitoring runtime role' \
->  'make monitor-status  - fleet health summary (read-only; stale shown as UNKNOWN)'
+>  'make monitor-status  - fleet health summary (read-only; stale shown as UNKNOWN)' \
+>  'make recovery-migrate - apply infra_control recovery-jobs migration (owner DB URL)' \
+>  'make recovery-status - recovery job counts (read-only)'
 
 list:
 >python3 scripts/ensure_inventory_fresh.py
@@ -137,3 +139,9 @@ monitoring-role:
 
 monitor-status:
 >set -a; . $(REGISTRY_ENV); set +a; set -a; . secrets/neon-monitoring.env; set +a; python3 scripts/infra.py monitor status
+
+recovery-migrate:
+>set -a; . $(OWNER_ENV); set +a; python3 scripts/db_migrate.py --schema infra_control --migrations-dir db/control_migrations --db-url-env NEON_OWNER_DATABASE_URL
+
+recovery-status:
+>set -a; . secrets/neon-lease.env; set +a; python3 scripts/infra.py recovery status
