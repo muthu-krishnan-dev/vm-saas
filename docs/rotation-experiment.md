@@ -10,8 +10,11 @@ VMs every randomised 2–3 h without waking the whole fleet?
 - **Simulation:** implemented and tested (unit + disposable-PostgreSQL
   integration). Simulation passing proves the *logic*, never provider
   behaviour.
-- **Real VM activity behaviour:** **not validated.** Phase B (§5) has not
-  been executed; no VM was contacted for this implementation.
+- **Real VM activity behaviour:** **validated negatively at one load
+  level (2026-12-12):** internal activity at 2% CPU + 64 MiB did **not**
+  prevent auto-pause (guest monotonic froze ~18 min from ~T+31 min).
+  Full record: `docs/activity-trial-warm-brook-2026-12-12.md`. Higher
+  loads remain untested.
 - **Real multi-VM rotation:** **not validated.** Phase D (§7) requires a
   separate explicit operator approval and has not been run.
 - Migration `db/control_migrations/002_rotation.sql` is **not applied to
@@ -139,7 +142,7 @@ unvalidated, and internal activity is *not* assumed to affect them.
 Provider-stopped (`provider_state=stopped` / gateway refusal) is always
 distinguished from inactivity pause and is never wake-retried by rotation.
 
-## 5. Phase B — single-VM live activity experiment (operator procedure, NOT executed)
+## 5. Phase B — single-VM live activity experiment (EXECUTED 2026-12-12: did not prevent pause)
 
 Target: `warm_brook` only, on explicit operator approval. Critical
 confound: **do not SSH-probe `warm_brook` from Runner A during the trial** —
