@@ -396,3 +396,31 @@ Implemented and tested (no real VM contacted; disposable PG only; not pushed):
   **0 recovery jobs**, no other node probed. Immediate-resume path observed live;
   full episode sequence (`AUTO_PAUSED→WAKE_PENDING→RESUMING`) integration-tested
   but not forced live. `monitor check` also gained `--connect-timeout` (was run-only).
+
+## 16. Addendum 2026-12-12 — multi-VM fleet monitoring readiness
+
+DB-only fleet inspection (no VM contacted, no live writes, no processes
+started; full detail `docs/fleet-monitoring-readiness.md`): 4 eligible
+probed nodes (`brave_galaxy`, `quick_forest`, `sleepy_crane`, `warm_brook` —
+all REGISTERED/enabled/scheduling-eligible, complete SSH connections,
+`idle_pause_possible=true`); `worker_mgmt` excluded as local controller;
+`vm_lin` excluded as `DISABLED` (known benign inconsistency:
+`enabled`/`schedulingEligible` true under lifecycle `DISABLED`, untouched,
+operator decision pending). No effective `controller`/`wake:*` leases, 0
+recovery jobs, migration 002 verified applied live (2026-12-12T06:00:52Z).
+
+- **Scheduler gap fixed:** pure `fleet_monitor.schedule_delay` now owns
+  loop delays; post-wake-exhaustion rows (`wake_timeout`/`wake_exhausted`)
+  cool down `excluded_interval × 4` (cap `backoff_cap`) instead of
+  re-entering a wake episode every excluded cycle. `--excluded-interval`/
+  `--stale-after` wired as `monitor run` flags. 7 new `ScheduleDelayTests`
+  (monitor suite 79).
+- **Recommended soak (operator-approved start, not started):** Runner A
+  systemd loop, `--leadership` on, `--provider-state` on, tailscale evidence
+  off initially, ssh 300 s / os+runtime 600 s / excluded 300 s /
+  stale-after 900 s / max-workers 2, wake 3×45 s; external Neon-heartbeat
+  watcher from the operator machine; GCP deferred. Procedure, example unit,
+  verification and abort conditions: `docs/fleet-monitoring-readiness.md` §5–6.
+- **Still approval-required:** starting the loop, push, `vm_lin` resolution,
+  Runner B activation, GCP. Exact next action (operator): run §6.0–6.1
+  pre-checks/classify-only trial, then decide on the supervised start.

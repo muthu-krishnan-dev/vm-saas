@@ -159,9 +159,17 @@ python3 scripts/infra.py monitor node <name> --limit 20 # latest + recent observ
 python3 scripts/infra.py monitor events --limit 50      # state-change events
 python3 scripts/infra.py monitor check --node <name>    # on-demand; sleeping/disabled/maintenance never probed
 python3 scripts/infra.py monitor check --node <name> --os --runtime
-python3 scripts/infra.py monitor run --active-controller [--once] [--provider-state] [--leadership] [--no-wake] [--wake-max-attempts 3] [--resume-timeout-seconds 45]
+python3 scripts/infra.py monitor run --active-controller [--once] [--provider-state] [--leadership] [--no-wake] [--wake-max-attempts 3] [--resume-timeout-seconds 45] [--excluded-interval 300] [--stale-after 900]
 make monitor-status
 ```
+
+Multi-VM supervised operation on Runner A (fleet eligibility snapshot,
+recommended soak intervals, systemd + external heartbeat watcher, operator
+enable procedure): `docs/fleet-monitoring-readiness.md`. Scheduler delays
+are owned by `fleet_monitor.schedule_delay`: wake healths retry after the
+resume window; a row whose wake episode exhausted (`wake_timeout`/
+`wake_exhausted`) cools down for `excluded_interval × 4` (cap
+`backoff_cap`) instead of re-entering a wake episode every excluded cycle.
 
 Staleness: a latest row older than `stale_after` (default 900 s) is reported
 with `stale: true` and `displayHealth: UNKNOWN` — stale data is never

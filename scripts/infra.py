@@ -371,6 +371,8 @@ def _monitor_config(args) -> monitor.MonitorConfig:
         ssh_interval=getattr(args, "ssh_interval", None) or 120,
         os_interval=getattr(args, "os_interval", None) or 300,
         runtime_interval=getattr(args, "runtime_interval", None) or 300,
+        excluded_interval=getattr(args, "excluded_interval", None) or 300,
+        stale_after=getattr(args, "stale_after", None) or 900,
         connect_timeout=getattr(args, "connect_timeout", None) or 10,
         max_workers=getattr(args, "max_workers", None) or 4,
         wake_enabled=not getattr(args, "no_wake", False),
@@ -620,18 +622,7 @@ def cmd_monitor_run(args) -> int:
                   file=_sys.stderr)
         for row in rows:
             nid = row["node_id"]
-            if row["health_state"] in monitor.WAKE_HEALTH_STATES:
-                # Wake episode: verify/retry after the resume window, not the
-                # failure backoff (bounded by wake_max_attempts in evaluate).
-                delay = max(5.0, float(cfg.resume_timeout_seconds)
-                            * (1 + rng.uniform(-cfg.jitter, cfg.jitter)))
-            elif row["ssh_state"] in ("skipped", "not_applicable") or row["health_state"] in (
-                    "SLEEPING", "DISABLED", "MAINTENANCE"):
-                delay = monitor.compute_delay(cfg.excluded_interval, 0, cfg, rng)
-            elif row["consecutive_failures"] > 0:
-                delay = monitor.compute_delay(cfg.ssh_interval, row["consecutive_failures"], cfg, rng)
-            else:
-                delay = monitor.compute_delay(cfg.ssh_interval, 0, cfg, rng)
+            delay = monitor.schedule_delay(row, cfg, rng)
             due[nid] = now + dt.timedelta(seconds=delay)
 
     prev_wall_ts: float | None = None
@@ -1362,6 +1353,8 @@ def build_parser() -> argparse.ArgumentParser:
     m_run.add_argument("--ssh-interval", type=int, help="SSH probe interval seconds (default 120)")
     m_run.add_argument("--os-interval", type=int, help="OS metrics interval seconds (default 300)")
     m_run.add_argument("--runtime-interval", type=int, help="Runtime check interval seconds (default 300)")
+    m_run.add_argument("--excluded-interval", type=int, help="Excluded/sleeping classification interval seconds (default 300)")
+    m_run.add_argument("--stale-after", type=int, help="Seconds after which a latest row is stale/displayed UNKNOWN (default 900)")
     m_run.add_argument("--connect-timeout", type=int, help="Per-probe SSH connect timeout seconds (default 10)")
     m_run.add_argument("--max-workers", type=int, help="Max concurrent probes (default 4)")
     m_run.add_argument("--leadership", action="store_true",

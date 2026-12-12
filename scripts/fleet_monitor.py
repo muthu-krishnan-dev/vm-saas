@@ -446,6 +446,46 @@ def compute_delay(interval: int, consecutive_failures: int, config: MonitorConfi
     return max(1.0, base * jitter)
 
 
+WAKE_EXHAUSTION_OUTCOMES = {"wake_timeout", "wake_exhausted"}
+WAKE_EXHAUSTION_COOLDOWN_MULTIPLIER = 4
+
+
+def schedule_delay(row: dict, config: MonitorConfig,
+                   rng: random.Random | None = None) -> float:
+    """Seconds until `row`'s node is next due, from its latest health row.
+
+    Wake-episode rows retry after the resume window. A row whose wake episode
+    just exhausted (`metrics.wake_outcome` in WAKE_EXHAUSTION_OUTCOMES) enters
+    a cooldown of excluded_interval x4 (capped at backoff_cap) instead of the
+    plain excluded interval, so a node that did not resume is not re-probed
+    into a fresh wake episode every excluded cycle. Excluded/sleeping rows
+    refresh at excluded_interval without failure backoff; other failing rows
+    back off exponentially from ssh_interval.
+    """
+    rng = rng or random
+    health = row.get("health_state")
+    if health in WAKE_HEALTH_STATES:
+        jitter = 1.0 + rng.uniform(-config.jitter, config.jitter)
+        return max(5.0, float(config.resume_timeout_seconds) * jitter)
+    metrics = row.get("metrics") or {}
+    if isinstance(metrics, str):
+        try:
+            metrics = json.loads(metrics)
+        except ValueError:
+            metrics = {}
+    if isinstance(metrics, dict) and metrics.get("wake_outcome") in WAKE_EXHAUSTION_OUTCOMES:
+        base = min(float(config.backoff_cap),
+                   float(config.excluded_interval) * WAKE_EXHAUSTION_COOLDOWN_MULTIPLIER)
+        jitter = 1.0 + rng.uniform(-config.jitter, config.jitter)
+        return max(1.0, base * jitter)
+    if row.get("ssh_state") in ("skipped", "not_applicable") or health in (
+            "SLEEPING", "DISABLED", "MAINTENANCE"):
+        return compute_delay(config.excluded_interval, 0, config, rng)
+    if int(row.get("consecutive_failures") or 0) > 0:
+        return compute_delay(config.ssh_interval, int(row["consecutive_failures"]), config, rng)
+    return compute_delay(config.ssh_interval, 0, config, rng)
+
+
 def should_observe(prev: dict | None, row: dict, now: datetime, config: MonitorConfig) -> bool:
     if prev is None:
         return True

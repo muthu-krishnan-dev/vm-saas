@@ -161,6 +161,68 @@ class BackoffTests(unittest.TestCase):
             self.assertTrue(80 <= d <= 120, d)
 
 
+class ScheduleDelayTests(unittest.TestCase):
+    def row(self, **kw):
+        base = {"health_state": "AVAILABLE", "ssh_state": "ok",
+                "consecutive_failures": 0, "metrics": {}}
+        base.update(kw)
+        return base
+
+    def test_wake_health_uses_resume_window(self):
+        rng = random.Random(1)
+        for health in ("AUTO_PAUSED", "WAKE_PENDING", "RESUMING"):
+            d = fm.schedule_delay(self.row(health_state=health), CFG, rng)
+            self.assertTrue(36 <= d <= 54, (health, d))
+
+    def test_wake_exhaustion_cooldown_is_excluded_x4(self):
+        rng = random.Random(2)
+        for outcome in ("wake_timeout", "wake_exhausted"):
+            for health in ("SLEEPING", "SUSPECT"):
+                d = fm.schedule_delay(
+                    self.row(health_state=health, ssh_state="timeout",
+                             metrics={"wake_outcome": outcome}), CFG, rng)
+                self.assertTrue(960 <= d <= 1440, (outcome, health, d))
+
+    def test_wake_exhaustion_cooldown_capped_at_backoff_cap(self):
+        rng = random.Random(3)
+        cfg = fm.MonitorConfig(excluded_interval=1000)
+        d = fm.schedule_delay(
+            self.row(health_state="SLEEPING", ssh_state="timeout",
+                     metrics={"wake_outcome": "wake_timeout"}), cfg, rng)
+        self.assertTrue(1440 <= d <= 2160, d)
+
+    def test_wake_exhaustion_string_metrics(self):
+        rng = random.Random(4)
+        d = fm.schedule_delay(
+            self.row(health_state="SLEEPING",
+                     metrics='{"wake_outcome": "wake_timeout"}'), CFG, rng)
+        self.assertTrue(960 <= d <= 1440, d)
+
+    def test_plain_sleeping_and_excluded_use_excluded_interval(self):
+        rng = random.Random(5)
+        d = fm.schedule_delay(self.row(health_state="SLEEPING", ssh_state="timeout"), CFG, rng)
+        self.assertTrue(240 <= d <= 360, d)
+        d = fm.schedule_delay(self.row(health_state="DISABLED", ssh_state="skipped"), CFG, rng)
+        self.assertTrue(240 <= d <= 360, d)
+        d = fm.schedule_delay(self.row(health_state="AVAILABLE", ssh_state="not_applicable"), CFG, rng)
+        self.assertTrue(240 <= d <= 360, d)
+
+    def test_other_outcomes_do_not_trigger_cooldown(self):
+        rng = random.Random(6)
+        d = fm.schedule_delay(
+            self.row(health_state="SLEEPING", ssh_state="timeout",
+                     metrics={"wake_outcome": "resumed"}), CFG, rng)
+        self.assertTrue(240 <= d <= 360, d)
+
+    def test_ok_and_failing_use_ssh_interval_with_backoff(self):
+        rng = random.Random(7)
+        d = fm.schedule_delay(self.row(), CFG, rng)
+        self.assertTrue(96 <= d <= 144, d)
+        d = fm.schedule_delay(self.row(health_state="SUSPECT", ssh_state="timeout",
+                                       consecutive_failures=3), CFG, rng)
+        self.assertTrue(768 <= d <= 1152, d)
+
+
 class ConcurrencyTests(unittest.TestCase):
     def test_bounded_concurrency(self):
         tracker = {"lock": threading.Lock(), "cur": 0, "max": 0}

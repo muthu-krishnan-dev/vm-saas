@@ -382,7 +382,9 @@ Lightweight sleeping-aware fleet monitoring (observer only, active
 controller only): `python3 scripts/infra.py monitor status|nodes|node|events|check|run`.
 Data lands in the separate Neon `infra_monitoring` schema; sleeping,
 maintenance and disabled nodes are never SSH-probed, and stale observations
-render as UNKNOWN. Full design: `docs/monitoring.md`.
+render as UNKNOWN. Full design: `docs/monitoring.md`. Supervised multi-VM
+operation on Runner A (eligibility, soak config, operator procedure):
+`docs/fleet-monitoring-readiness.md`.
 
 ## Sync model — DB is the source of truth, every runner converges
 
