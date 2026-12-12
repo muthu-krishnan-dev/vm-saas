@@ -326,3 +326,59 @@ tailscale status --json | <filter HostName=instabox-warm-brook-3886>            
   resume path; monitor supervision/retention; exact live cooldown behaviour beyond code evidence.
 
 **Exact next action (operator):** review `bda7018..2ac6467`, decide `vm_lin`, approve push.
+
+## 15. Addendum 2026-12-12 — InstaBox auto-pause wake/recovery flow
+
+Implemented and tested (no real VM contacted; disposable PG only; not pushed):
+
+- **Flow** (`scripts/fleet_monitor.py`): timeouts ≥ sleep threshold (3) on a
+  wake-eligible (enabled, scheduling-eligible, operational, non-local),
+  idle-pause-possible node open a bounded wake episode instead of terminal
+  probable-sleep: detection probe = attempt 1 → `AUTO_PAUSED`; further
+  timeouts → `WAKE_PENDING`; transient SSH responses (`failed`/`refused`/`dns_failed`)
+  mid-episode → `RESUMING`. Retries every `resume_timeout_seconds` (default 45,
+  `--resume-timeout-seconds`) up to `wake_max_attempts` (default 3,
+  `--wake-max-attempts`); `--no-wake` restores legacy probable-`SLEEPING`.
+  Scheduler rechecks wake healths after the resume window (not failure backoff).
+- **Outcomes distinguished** (recorded in latest-row `metrics`: `wake_attempts`,
+  `wake_started_at`, `last_wake_attempt_at`, `wake_duration_seconds`):
+  `resumed` (+`resume_duration_seconds`, → `AVAILABLE` + OS/runtime checks, never a
+  recovery job) · still timing out at bound → probable-sleep/`SUSPECT` fallback with
+  `wake_timeout`/`wake_exhausted` (never `UNAVAILABLE` from wake timeouts alone —
+  evidence bar unchanged) · `provider_stopped` gateway refusal → `UNAVAILABLE`,
+  episode aborted, **no retry loop** · auth/config → `SUSPECT`, episode aborted
+  (`aborted_auth_failed`/`aborted_config_error`; auth never opens an episode) ·
+  guest-alive evidence → `aborted_guest_alive`.
+- **Concurrency:** per-node execution lease `wake:<node_id>` on the existing lease
+  table via `WakeLeaseGuard` (no new tables): only the holder probes-to-wake;
+  other-owner or fenced-out workers get a blocked row preserving state
+  (`wake_outcome=blocked_concurrent`, zero SSH attempts); same-owner adopt+renew;
+  episode TTL = attempts×resume_timeout+60 s; released when the episode closes.
+  Layers on the existing loop flock + leadership fencing; wired into
+  `monitor run` and `monitor check` (`--wake-db-url-env`).
+- **Migration** `db/monitoring_migrations/002_wake_states.sql`: widens health CHECKs
+  (+`AUTO_PAUSED`/`WAKE_PENDING`/`RESUMING`) and ssh CHECK (+`provider_stopped` —
+  fixes a latent Priority C bug where persisting a provider-stopped row would
+  violate the 001 constraint). Migration file only; **not applied to live Neon** —
+  apply before running a wake-enabled loop.
+- **Tests:** monitor unit suite 52→72 (+20 wake/guard tests incl. full
+  paused→wake→available sequence, exhaustion, provider-stopped/auth/guest-alive
+  aborts, blocked-concurrent, guard adopt/fencing/fail-closed), recovery policy
+  14→15 (wake healths never create jobs), new disposable-PG integration
+  `tests/test_wake_integration.py` (19 checks: persisted sequence
+  SUSPECT→AUTO_PAUSED→WAKE_PENDING→AVAILABLE, lease release, cross-worker block,
+  provider-stopped persistence + reset, generation-2 fencing takeover), gated by
+  `INFRA_WAKE_INTEGRATION_TEST=1` + localhost `INFRA_WAKE_TEST_DATABASE_URL`.
+  Existing probable-sleep tests updated to the new default (AUTO_PAUSED) with
+  `--no-wake` legacy expectations retained. Also found during final gated
+  verification: the registry integration suite's step 13 was pre-existingly
+  broken (empty-host UPDATE rejected by `node_connections_host` CHECK; earlier
+  "PASS" readings had masked the exit code through a pipe) — fixed to
+  delete/re-insert the connection row; suite now passes with rc=0.
+- **Limitations:** episode entry still keys on `timeout` category at threshold —
+  a paused VM whose probes surface only as gateway `failed` (never `timeout`)
+  stays `SUSPECT` without waking (conservative, by design); wake advances only
+  when probing is allowed (`--no-probe` cycles reset episode counters like other
+  counters); provider-known `paused` stays never-probed `SLEEPING` (lifecycle
+  planner owns explicit wake); live behaviour not re-validated on a VM in this
+  change (safety boundary) — logic is covered by unit + disposable integration.

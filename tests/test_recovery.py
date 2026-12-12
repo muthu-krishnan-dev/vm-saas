@@ -40,6 +40,15 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(d["evidence"]["consecutive_failures"], 5)
         self.assertEqual(d["evidence"]["health_state"], "UNAVAILABLE")
 
+    def test_wake_episode_states_never_create_jobs(self):
+        # Auto-pause wake flow healths are explicitly not failures: even with
+        # repeated failures they must skip (successful resume creates nothing).
+        for health in ("AUTO_PAUSED", "WAKE_PENDING", "RESUMING"):
+            with self.subTest(health=health):
+                d = self.decide(lat=latest(health=health, failures=9, timeouts=9))
+                self.assertEqual(d["action"], "skip")
+                self.assertIn("not UNAVAILABLE", d["reason"])
+
     def test_insufficient_repeats_skip(self):
         d = self.decide(lat=latest(failures=2))
         self.assertEqual((d["action"], "consecutive" in d["reason"]), ("skip", True))

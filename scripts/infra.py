@@ -373,7 +373,25 @@ def _monitor_config(args) -> monitor.MonitorConfig:
         runtime_interval=getattr(args, "runtime_interval", None) or 300,
         connect_timeout=getattr(args, "connect_timeout", None) or 10,
         max_workers=getattr(args, "max_workers", None) or 4,
+        wake_enabled=not getattr(args, "no_wake", False),
+        wake_max_attempts=getattr(args, "wake_max_attempts", None) or 3,
+        resume_timeout_seconds=getattr(args, "resume_timeout_seconds", None) or 45,
     )
+
+
+def _wake_guard(args, cfg):
+    """Per-node wake lease guard (existing lease table, scope wake:<node>).
+
+    Owner identity matches the leadership identity when --runner-id is given,
+    so a one-shot check on the leader host can adopt the loop's wake lease.
+    Returns None when wake is disabled (pure classify behaviour preserved).
+    """
+    if not cfg.wake_enabled:
+        return None
+    import socket
+    owner = getattr(args, "runner_id", None) or socket.gethostname()
+    db_url_env = getattr(args, "wake_db_url_env", None) or leadership.DEFAULT_DB_URL_ENV
+    return monitor.WakeLeaseGuard(owner=owner, db_url_env=db_url_env)
 
 
 def _registry_nodes(args) -> list[dict] | None:
@@ -476,6 +494,7 @@ def cmd_monitor_events(args) -> int:
 def cmd_monitor_check(args) -> int:
     import datetime as dt
     _monitor_load_env()
+    _recovery_load_env()
     cfg = _monitor_config(args)
     with connect(args) as rconn:
         node = registry.get_node(rconn, args.schema, args.node, include_deleted=True)
@@ -496,7 +515,7 @@ def cmd_monitor_check(args) -> int:
             or ts_evidence.get((node.get("metadata") or {}).get("instabox_id"))
             or ts_evidence.get(args.node),
             prev=prev_map.get(args.node), config=cfg, source="manual", now=now,
-            do_os=args.os, do_runtime=args.runtime,
+            do_os=args.os, do_runtime=args.runtime, wake_guard=_wake_guard(args, cfg),
         )
         persisted = store.persist_batch([row], prev_map, cfg) if not args.no_persist else {"skipped": True}
     finally:
@@ -552,6 +571,8 @@ def cmd_monitor_run(args) -> int:
             return 2
         print(f"monitor: controller leadership acquired generation={leader.generation} "
               f"ttl={args.leadership_ttl}s", file=_sys.stderr)
+    _recovery_load_env()
+    wake_guard = _wake_guard(args, cfg)
     due: dict[str, dt.datetime] = {}
     last_os: dict[str, dt.datetime] = {}
     last_runtime: dict[str, dt.datetime] = {}
@@ -571,6 +592,7 @@ def cmd_monitor_run(args) -> int:
             prober_factory=lambda node: monitor.SshProber(node, cfg),
             provider_states=provider_states, source=source, now=now,
             allow_probe=not args.no_probe, guest_evidence=ts_evidence,
+            wake_guard=None if args.no_probe else wake_guard,
         )
         by_id = {n["nodeId"]: n for n in due_nodes}
         for row in rows:
@@ -598,7 +620,12 @@ def cmd_monitor_run(args) -> int:
                   file=_sys.stderr)
         for row in rows:
             nid = row["node_id"]
-            if row["ssh_state"] in ("skipped", "not_applicable") or row["health_state"] in (
+            if row["health_state"] in monitor.WAKE_HEALTH_STATES:
+                # Wake episode: verify/retry after the resume window, not the
+                # failure backoff (bounded by wake_max_attempts in evaluate).
+                delay = max(5.0, float(cfg.resume_timeout_seconds)
+                            * (1 + rng.uniform(-cfg.jitter, cfg.jitter)))
+            elif row["ssh_state"] in ("skipped", "not_applicable") or row["health_state"] in (
                     "SLEEPING", "DISABLED", "MAINTENANCE"):
                 delay = monitor.compute_delay(cfg.excluded_interval, 0, cfg, rng)
             elif row["consecutive_failures"] > 0:
@@ -1314,6 +1341,12 @@ def build_parser() -> argparse.ArgumentParser:
     m_check.add_argument("--provider-state", action="store_true", help="Enrich with read-only instabox ls state")
     m_check.add_argument("--tailscale-evidence", action="store_true", help="Enrich with passive Tailscale guest-liveness evidence (never sends traffic to VMs)")
     m_check.add_argument("--no-persist", action="store_true", help="Do not write the observation")
+    m_check.add_argument("--no-wake", action="store_true",
+                         help="Disable auto-pause wake attempts (classify only, no wake lease)")
+    m_check.add_argument("--wake-max-attempts", type=int, help="Bounded wake attempts per episode (default 3)")
+    m_check.add_argument("--resume-timeout-seconds", type=int, help="Seconds between wake attempts (default 45)")
+    m_check.add_argument("--wake-db-url-env", default=leadership.DEFAULT_DB_URL_ENV,
+                         help="Env var holding the control DB URL for the per-node wake lease")
     add_monitor_conns(m_check)
     m_check.set_defaults(func=cmd_monitor_check)
 
@@ -1338,6 +1371,12 @@ def build_parser() -> argparse.ArgumentParser:
     m_run.add_argument("--leadership-db-url-env", default=leadership.DEFAULT_DB_URL_ENV,
                        help="Env var holding the control DB URL for the leadership lease")
     m_run.add_argument("--runner-id", help="Leadership identity (default: hostname)")
+    m_run.add_argument("--no-wake", action="store_true",
+                       help="Disable auto-pause wake attempts (suspected auto-pause stays probable-SLEEPING)")
+    m_run.add_argument("--wake-max-attempts", type=int, help="Bounded wake attempts per episode (default 3)")
+    m_run.add_argument("--resume-timeout-seconds", type=int, help="Seconds between wake attempts (default 45)")
+    m_run.add_argument("--wake-db-url-env", default=leadership.DEFAULT_DB_URL_ENV,
+                       help="Env var holding the control DB URL for the per-node wake lease")
     add_monitor_conns(m_run)
     m_run.set_defaults(func=cmd_monitor_run)
 

@@ -83,8 +83,15 @@ class ClassificationTests(unittest.TestCase):
         c1 = fm.classify(node(), probe, provider_state=None, consecutive_timeouts=1, config=CFG)
         c3 = fm.classify(node(), probe, provider_state=None, consecutive_timeouts=3, config=CFG)
         self.assertEqual(c1.health, "SUSPECT")
-        self.assertEqual(c3.health, "SLEEPING")
-        self.assertFalse(c3.probe_allowed)
+        # Wake enabled (default): threshold opens a wake episode instead of
+        # terminal probable-sleeping; probing continues under the bound.
+        self.assertEqual(c3.health, "AUTO_PAUSED")
+        self.assertTrue(c3.probe_allowed)
+        # Wake disabled: legacy probable-sleeping behaviour preserved.
+        no_wake = fm.MonitorConfig(wake_enabled=False)
+        c3nw = fm.classify(node(), probe, provider_state=None, consecutive_timeouts=3, config=no_wake)
+        self.assertEqual(c3nw.health, "SLEEPING")
+        self.assertFalse(c3nw.probe_allowed)
 
     def test_timeout_progression_no_idle_pause_becomes_unavailable(self):
         # Genuine unavailability requires independent evidence: guest offline
@@ -415,7 +422,8 @@ class EvidenceGatedTests(unittest.TestCase):
     def test_idle_pause_then_resume_with_evidence(self):
         cls = fm.classify(node(), fm.ProbeResult("timeout", "t"), provider_state=None,
                           consecutive_timeouts=3, config=CFG, guest_evidence="offline")
-        self.assertEqual(cls.health, "SLEEPING")
+        # Suspected auto-pause opens a wake episode (attempt 1), not terminal sleep.
+        self.assertEqual(cls.health, "AUTO_PAUSED")
         prev = {"consecutive_failures": 3, "consecutive_timeouts": 3, "last_success_at": None}
         row = fm.evaluate_node(node(), FakeProber("ok"), provider_state=None, prev=prev,
                                config=CFG, source="test", now=NOW, guest_evidence="alive")
@@ -458,6 +466,274 @@ class EvidenceGatedTests(unittest.TestCase):
         def boom(*a, **k):
             raise OSError("no tailscale")
         self.assertEqual(fm.fetch_tailscale_evidence(runner=boom), {})
+
+
+class FakeWakeGuard:
+    def __init__(self, held=True):
+        self.held = held
+        self.acquired = []
+        self.released = []
+
+    def acquire(self, node_id, ttl_seconds):
+        self.acquired.append((node_id, ttl_seconds))
+        return self.held
+
+    def release(self, node_id):
+        self.released.append(node_id)
+        return True
+
+
+def episode_prev(attempts=1, started=NOW, health="AUTO_PAUSED", timeouts=3, failures=3):
+    return {"health_state": health, "consecutive_timeouts": timeouts,
+            "consecutive_failures": failures, "last_success_at": None,
+            "metrics": {"wake_attempts": attempts, "wake_started_at": started.isoformat()}}
+
+
+class WakeFlowTests(unittest.TestCase):
+    """Auto-pause wake flow: suspected pause -> controlled SSH wake -> verified."""
+
+    def test_detection_opens_episode_attempt1(self):
+        cls = fm.classify(node(), fm.ProbeResult("timeout", "t"), provider_state=None,
+                          consecutive_timeouts=3, config=CFG, wake_attempts=0)
+        self.assertEqual(cls.health, "AUTO_PAUSED")
+        self.assertEqual(cls.failure_category, "auto_pause_suspected")
+        self.assertTrue(cls.probe_allowed)
+
+    def test_second_timeout_is_wake_pending(self):
+        cls = fm.classify(node(), fm.ProbeResult("timeout", "t"), provider_state=None,
+                          consecutive_timeouts=4, config=CFG, wake_attempts=1)
+        self.assertEqual(cls.health, "WAKE_PENDING")
+        self.assertEqual(cls.failure_category, "wake_pending")
+
+    def test_transient_mid_episode_is_resuming(self):
+        cls = fm.classify(node(), fm.ProbeResult("failed", "transitioning"), provider_state=None,
+                          consecutive_timeouts=0, config=CFG, consecutive_failures=4,
+                          wake_attempts=1)
+        self.assertEqual(cls.health, "RESUMING")
+        self.assertEqual(cls.failure_category, "resuming")
+
+    def test_exhaustion_on_timeout_falls_back_to_probable_sleeping(self):
+        cls = fm.classify(node(), fm.ProbeResult("timeout", "t"), provider_state=None,
+                          consecutive_timeouts=5, config=CFG, wake_attempts=2)
+        self.assertEqual(cls.health, "SLEEPING")
+        self.assertFalse(cls.probe_allowed)
+
+    def test_exhaustion_on_transient_falls_back_to_suspect(self):
+        cls = fm.classify(node(), fm.ProbeResult("failed", "x"), provider_state=None,
+                          consecutive_timeouts=0, config=CFG, consecutive_failures=5,
+                          wake_attempts=2)
+        self.assertEqual(cls.health, "SUSPECT")
+
+    def test_wake_disabled_never_opens_episode(self):
+        cfg = fm.MonitorConfig(wake_enabled=False)
+        cls = fm.classify(node(), fm.ProbeResult("timeout", "t"), provider_state=None,
+                          consecutive_timeouts=3, config=cfg, wake_attempts=0)
+        self.assertEqual(cls.health, "SLEEPING")
+        cls2 = fm.classify(node(), fm.ProbeResult("failed", "x"), provider_state=None,
+                           consecutive_timeouts=0, config=cfg, consecutive_failures=4,
+                           wake_attempts=1)
+        self.assertEqual(cls2.health, "SUSPECT")
+
+    def test_scheduling_ineligible_never_wakes(self):
+        n = node()
+        n["schedulingEligible"] = False
+        cls = fm.classify(n, fm.ProbeResult("timeout", "t"), provider_state=None,
+                          consecutive_timeouts=3, config=CFG, wake_attempts=0)
+        self.assertEqual(cls.health, "SLEEPING")
+
+    def test_idle_impossible_never_wakes(self):
+        cls = fm.classify(node(idle=False), fm.ProbeResult("timeout", "t"), provider_state=None,
+                          consecutive_timeouts=3, config=CFG, wake_attempts=0)
+        self.assertEqual(cls.health, "SUSPECT")
+
+    def test_auth_failure_never_opens_episode(self):
+        cls = fm.classify(node(), fm.ProbeResult("auth_failed"), provider_state=None,
+                          consecutive_timeouts=9, config=CFG, wake_attempts=0)
+        self.assertEqual(cls.health, "SUSPECT")
+        self.assertEqual(cls.failure_category, "auth_failed")
+
+    def test_evaluate_paused_wake_available_sequence(self):
+        t = lambda s: NOW + timedelta(seconds=s)
+        guard = FakeWakeGuard()
+        r1 = fm.evaluate_node(node(), FakeProber("timeout"), provider_state=None, prev=None,
+                              config=CFG, source="test", now=t(0), wake_guard=guard)
+        self.assertEqual(r1["health_state"], "SUSPECT")
+        self.assertNotIn("wake_attempts", r1["metrics"])
+        r2 = fm.evaluate_node(node(), FakeProber("timeout"), provider_state=None, prev=r1,
+                              config=CFG, source="test", now=t(120), wake_guard=guard)
+        self.assertEqual(r2["health_state"], "SUSPECT")
+        r3 = fm.evaluate_node(node(), FakeProber("timeout"), provider_state=None, prev=r2,
+                              config=CFG, source="test", now=t(240), wake_guard=guard)
+        self.assertEqual(r3["health_state"], "AUTO_PAUSED")
+        self.assertEqual(r3["metrics"]["wake_attempts"], 1)
+        self.assertEqual(r3["metrics"]["wake_started_at"], t(240).isoformat())
+        self.assertEqual(r3["metrics"]["last_wake_attempt_at"], t(240).isoformat())
+        r4 = fm.evaluate_node(node(), FakeProber("timeout"), provider_state=None, prev=r3,
+                              config=CFG, source="test", now=t(285), wake_guard=guard)
+        self.assertEqual(r4["health_state"], "WAKE_PENDING")
+        self.assertEqual(r4["metrics"]["wake_attempts"], 2)
+        self.assertEqual(r4["metrics"]["wake_started_at"], t(240).isoformat())
+        self.assertEqual(guard.released, [])
+        r5 = fm.evaluate_node(node(), FakeProber("ok"), provider_state=None, prev=r4,
+                              config=CFG, source="test", now=t(330), do_os=True,
+                              do_runtime=True, wake_guard=guard)
+        self.assertEqual(r5["health_state"], "AVAILABLE")
+        self.assertEqual(r5["metrics"]["wake_outcome"], "resumed")
+        self.assertEqual(r5["metrics"]["wake_attempts"], 3)
+        self.assertEqual(r5["metrics"]["resume_duration_seconds"], 90)
+        self.assertEqual((r5["consecutive_failures"], r5["consecutive_timeouts"]), (0, 0))
+        self.assertEqual(r5["runtime_state"], "ok")
+        self.assertEqual(guard.released, ["n1"])  # episode closed -> lease released
+
+    def test_evaluate_wake_exhaustion_records_timeout_outcome(self):
+        t = lambda s: NOW + timedelta(seconds=s)
+        prev = episode_prev(attempts=2, started=t(0), health="WAKE_PENDING", timeouts=4, failures=4)
+        row = fm.evaluate_node(node(), FakeProber("timeout"), provider_state=None, prev=prev,
+                               config=CFG, source="test", now=t(90))
+        self.assertEqual(row["health_state"], "SLEEPING")
+        self.assertEqual(row["metrics"]["wake_outcome"], "wake_timeout")
+        self.assertEqual(row["metrics"]["wake_attempts"], 3)
+        self.assertEqual(row["metrics"]["wake_duration_seconds"], 90)
+
+    def test_provider_stopped_mid_episode_aborts_without_retry_loop(self):
+        guard = FakeWakeGuard()
+        row = fm.evaluate_node(node(), FakeProber("provider_stopped"), provider_state=None,
+                               prev=episode_prev(), config=CFG, source="test",
+                               now=NOW + timedelta(seconds=45), wake_guard=guard)
+        self.assertEqual(row["health_state"], "UNAVAILABLE")
+        self.assertEqual(row["provider_state"], "stopped")
+        self.assertEqual(row["metrics"]["wake_outcome"], "provider_stopped")
+        self.assertEqual(row["metrics"]["wake_attempts"], 2)
+        self.assertEqual(guard.released, ["n1"])
+
+    def test_auth_mid_episode_aborts_episode(self):
+        guard = FakeWakeGuard()
+        row = fm.evaluate_node(node(), FakeProber("auth_failed"), provider_state=None,
+                               prev=episode_prev(), config=CFG, source="test",
+                               now=NOW + timedelta(seconds=45), wake_guard=guard)
+        self.assertEqual(row["health_state"], "SUSPECT")
+        self.assertEqual(row["metrics"]["wake_outcome"], "aborted_auth_failed")
+        self.assertEqual(guard.released, ["n1"])
+
+    def test_guest_alive_mid_episode_aborts_episode(self):
+        row = fm.evaluate_node(node(), FakeProber("timeout"), provider_state=None,
+                               prev=episode_prev(), config=CFG, source="test",
+                               now=NOW + timedelta(seconds=45), guest_evidence="alive")
+        self.assertEqual(row["health_state"], "SUSPECT")
+        self.assertEqual(row["metrics"]["wake_outcome"], "aborted_guest_alive")
+
+    def test_blocked_by_concurrent_worker_skips_probe_and_preserves_state(self):
+        guard = FakeWakeGuard(held=False)
+        prober = FakeProber("ok")
+        prev = episode_prev()
+        prev["ssh_state"] = "timeout"
+        row = fm.evaluate_node(node(), prober, provider_state=None, prev=prev,
+                               config=CFG, source="test", now=NOW + timedelta(seconds=45),
+                               wake_guard=guard)
+        self.assertEqual(prober.calls, 0)
+        self.assertEqual(row["health_state"], "AUTO_PAUSED")
+        self.assertEqual((row["consecutive_timeouts"], row["consecutive_failures"]), (3, 3))
+        self.assertEqual(row["metrics"]["wake_outcome"], "blocked_concurrent")
+        self.assertEqual(guard.acquired[0][0], "n1")
+
+    def test_guard_not_consulted_when_wake_disabled(self):
+        guard = FakeWakeGuard(held=False)
+        cfg = fm.MonitorConfig(wake_enabled=False)
+        prev = {"health_state": "SUSPECT", "consecutive_timeouts": 2,
+                "consecutive_failures": 2, "metrics": {}, "last_success_at": None}
+        row = fm.evaluate_node(node(), FakeProber("timeout"), provider_state=None, prev=prev,
+                               config=cfg, source="test", now=NOW, wake_guard=guard)
+        self.assertEqual(guard.acquired, [])
+        self.assertEqual(row["health_state"], "SLEEPING")
+
+
+class WakeLeaseGuardTests(unittest.TestCase):
+    """Guard logic over a fake lease client mirroring lease.py SQL semantics."""
+
+    class FakeLease:
+        def __init__(self):
+            self.rows = {}
+
+        def _expired(self, row):
+            return row["state"] == "active" and row.get("_expired", False)
+
+        def acquire(self, scope, job_id, runner_id, owner, ttl, db_url_env=None):
+            row = self.rows.get(scope)
+            if row and row["state"] == "active" and not self._expired(row):
+                return {"ok": False, "reason": "lease_held"}
+            generation = (row["generation"] + 1) if row else 1
+            self.rows[scope] = {"job_id": job_id, "owner": owner, "generation": generation,
+                                "state": "active", "_expired": False}
+            return {"ok": True, "generation": generation}
+
+        def renew(self, scope, job_id, owner, generation, ttl, db_url_env=None):
+            row = self.rows.get(scope)
+            if (not row or row["state"] != "active" or self._expired(row)
+                    or row["job_id"] != job_id or row["owner"] != owner
+                    or row["generation"] != int(generation)):
+                return {"ok": False, "reason": "lease_lost"}
+            return {"ok": True, "generation": int(generation)}
+
+        def release(self, scope, job_id, owner, generation, db_url_env=None):
+            row = self.rows.get(scope)
+            if (not row or row["state"] != "active" or row["job_id"] != job_id
+                    or row["owner"] != owner or row["generation"] != int(generation)):
+                return {"ok": False, "reason": "lease_lost"}
+            row["state"] = "released"
+            return {"ok": True}
+
+        def status(self, scope, db_url_env=None):
+            row = self.rows.get(scope)
+            if not row:
+                return {"ok": True, "found": False, "scope": scope}
+            return {"ok": True, "found": True, "scope": scope, "job_id": row["job_id"],
+                    "owner": row["owner"], "generation": row["generation"],
+                    "effective_state": "expired" if self._expired(row) else row["state"]}
+
+        def expire(self, scope):
+            self.rows[scope]["_expired"] = True
+
+    def test_acquire_excludes_other_owner_and_release_frees(self):
+        fake = self.FakeLease()
+        a = fm.WakeLeaseGuard(owner="worker-a", lease_client=fake)
+        b = fm.WakeLeaseGuard(owner="worker-b", lease_client=fake)
+        self.assertTrue(a.acquire("n1", 300))
+        self.assertFalse(b.acquire("n1", 300))
+        self.assertTrue(a.release("n1"))
+        self.assertTrue(b.acquire("n1", 300))
+
+    def test_same_owner_reacquire_adopts_without_generation_bump(self):
+        fake = self.FakeLease()
+        a = fm.WakeLeaseGuard(owner="worker-a", lease_client=fake)
+        self.assertTrue(a.acquire("n1", 300))
+        gen1 = fake.rows["wake:n1"]["generation"]
+        # New guard instance (e.g. one-shot CLI after the loop) same owner adopts.
+        a2 = fm.WakeLeaseGuard(owner="worker-a", lease_client=fake)
+        self.assertTrue(a2.acquire("n1", 300))
+        self.assertEqual(fake.rows["wake:n1"]["generation"], gen1)
+
+    def test_expired_lease_takeover_fences_old_holder(self):
+        fake = self.FakeLease()
+        a = fm.WakeLeaseGuard(owner="worker-a", lease_client=fake)
+        b = fm.WakeLeaseGuard(owner="worker-b", lease_client=fake)
+        self.assertTrue(a.acquire("n1", 300))
+        fake.expire("wake:n1")
+        self.assertTrue(b.acquire("n1", 300))
+        self.assertEqual(fake.rows["wake:n1"]["generation"], 2)
+        self.assertFalse(a.acquire("n1", 300))  # stale holder fenced out
+
+    def test_database_error_fails_closed(self):
+        class Boom:
+            def status(self, *args, **kwargs):
+                raise RuntimeError("connection refused")
+            def acquire(self, *args, **kwargs):
+                raise RuntimeError("connection refused")
+            def renew(self, *args, **kwargs):
+                raise RuntimeError("connection refused")
+            def release(self, *args, **kwargs):
+                raise RuntimeError("connection refused")
+        guard = fm.WakeLeaseGuard(owner="worker-a", lease_client=Boom())
+        self.assertFalse(guard.acquire("n1", 300))
 
 
 class ProviderStoppedTests(unittest.TestCase):

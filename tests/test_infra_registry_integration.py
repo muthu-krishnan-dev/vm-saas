@@ -227,10 +227,22 @@ def main() -> int:
         # 13. failed synchronization and retry / 14. last-known-good preserved
         last_good = (out_dir / "hosts.yml").read_text(encoding="utf-8")
         # Force an invalid node directly to cause sync failure, then repair.
+        # (Deleting the connection row: an empty-host UPDATE is rejected by the
+        # node_connections_host CHECK constraint, so it cannot be used here.)
+        conn_cols = ("connection_type", "ansible_connection", "ansible_host", "ansible_port",
+                     "ansible_user", "provider", "private_key_ref", "known_hosts_ref",
+                     "host_key_policy", "extra_vars")
         with conn.transaction():
             with conn.cursor() as cur:
                 cur.execute(
-                    sql.SQL("UPDATE {}.node_connections SET ansible_host = '' WHERE node_id = %s").format(sql.Identifier(schema)),
+                    sql.SQL("SELECT {} FROM {}.node_connections WHERE node_id = %s").format(
+                        sql.SQL(", ").join(map(sql.Identifier, conn_cols)), sql.Identifier(schema)),
+                    ("itest_node1",),
+                )
+                saved_conn = cur.fetchone()
+                assert_true(saved_conn is not None, "connection row missing before step 13")
+                cur.execute(
+                    sql.SQL("DELETE FROM {}.node_connections WHERE node_id = %s").format(sql.Identifier(schema)),
                     ("itest_node1",),
                 )
         try:
@@ -241,11 +253,17 @@ def main() -> int:
         after_bad = (out_dir / "hosts.yml").read_text(encoding="utf-8")
         assert_true(after_bad == last_good, "last-known-good inventory changed on failed sync")
         # repair
+        from psycopg.types.json import Jsonb
+        insert_vals = tuple(Jsonb(v) if isinstance(v, (dict, list)) else v for v in saved_conn)
         with conn.transaction():
             with conn.cursor() as cur:
                 cur.execute(
-                    sql.SQL("UPDATE {}.node_connections SET ansible_host = '127.0.0.1' WHERE node_id = %s").format(sql.Identifier(schema)),
-                    ("itest_node1",),
+                    sql.SQL("INSERT INTO {}.node_connections (node_id, {}) VALUES (%s, {})").format(
+                        sql.Identifier(schema),
+                        sql.SQL(", ").join(map(sql.Identifier, conn_cols)),
+                        sql.SQL(", ").join(sql.Placeholder() for _ in conn_cols),
+                    ),
+                    ("itest_node1", *insert_vals),
                 )
         sync3 = inventory.sync_inventory(conn, schema, out_dir, source="integration-test", note="repaired", validate=False)
         assert_true(sync3["ok"], "retry sync failed")

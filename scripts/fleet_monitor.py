@@ -21,19 +21,28 @@ import random
 import signal
 import subprocess
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import infra_registry as registry
+import lease as _exec_lease
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SCHEMA = os.environ.get("INFRA_MONITORING_SCHEMA", "infra_monitoring")
 DEFAULT_DB_URL_ENV = "NEON_MONITORING_DATABASE_URL"
 
-HEALTH_STATES = {"AVAILABLE", "BUSY", "SLEEPING", "SUSPECT", "UNAVAILABLE", "MAINTENANCE", "DISABLED", "UNKNOWN"}
+HEALTH_STATES = {"AVAILABLE", "BUSY", "SLEEPING", "SUSPECT", "UNAVAILABLE", "MAINTENANCE",
+                 "DISABLED", "UNKNOWN", "AUTO_PAUSED", "WAKE_PENDING", "RESUMING"}
 PROVIDER_SLEEPING = {"paused", "sleeping", "suspended", "idle_paused"}
+# Auto-pause wake flow (see classify/evaluate_node): a VM suspected of provider
+# auto-pause is woken by controlled SSH attempts. WAKE_HEALTH_STATES are the
+# in-episode health states; none of them may create recovery jobs (policy only
+# acts on UNAVAILABLE) and a successful resume lands in AVAILABLE/BUSY.
+WAKE_HEALTH_STATES = {"AUTO_PAUSED", "WAKE_PENDING", "RESUMING"}
+WAKE_TRANSIENT_CATEGORIES = {"failed", "refused", "dns_failed"}
 
 
 class MonitorError(registry.RegistryError):
@@ -56,6 +65,9 @@ class MonitorConfig:
     heartbeat_observation: int = 3600  # store an observation at least hourly even if unchanged
     resume_gap_threshold: int = 60     # wall-vs-monotonic drift (s) treated as a sandbox pause/resume
     resume_stall_threshold: int = 90   # wall gap (s) between loop iterations treated as a stall/resume
+    wake_enabled: bool = True            # controlled SSH wake attempts for suspected auto-pause
+    wake_max_attempts: int = 3           # bounded wake attempts per episode (incl. detection probe)
+    resume_timeout_seconds: int = 45     # wait between wake attempts (resume window / retry interval)
 
 
 @dataclass
@@ -103,6 +115,23 @@ def _idle_pause_possible(node: dict) -> bool:
     return bool(availability.get("idle_pause_possible", True))
 
 
+def _wake_eligible(node: dict) -> bool:
+    """A VM we actually want running may be woken from suspected auto-pause.
+
+    Excluded/disabled/maintenance/sleeping-lifecycle/local nodes are already
+    returned earlier by classify(); this adds the scheduling-eligibility and
+    registry-lifecycle gates for the wake flow specifically.
+    """
+    if node.get("deletedAt") or not node.get("enabled", True):
+        return False
+    if not node.get("schedulingEligible", True):
+        return False
+    lifecycle = str(node.get("lifecycleState") or "REGISTERED").upper()
+    if lifecycle in ("SLEEPING", "MAINTENANCE", "DRAINING", "DISABLED", "DEREGISTERED"):
+        return False
+    return not is_local_node(node)
+
+
 def is_local_node(node: dict) -> bool:
     conn = node.get("connection") or {}
     return conn.get("ansibleConnection") == "local" or conn.get("connectionType") == "local"
@@ -111,7 +140,8 @@ def is_local_node(node: dict) -> bool:
 def classify(node: dict, probe: ProbeResult | None, *, provider_state: str | None,
              consecutive_timeouts: int, config: MonitorConfig,
              guest_evidence: str | None = None,
-             consecutive_failures: int | None = None) -> Classification:
+             consecutive_failures: int | None = None,
+             wake_attempts: int = 0) -> Classification:
     """Pure sleeping-aware classifier. `probe` is None when no probe ran yet.
 
     Management connectivity (SSH) is deliberately separated from VM
@@ -124,6 +154,19 @@ def classify(node: dict, probe: ProbeResult | None, *, provider_state: str | Non
     failures are always SUSPECT. Without independent evidence the result
     stays SUSPECT/UNKNOWN rather than inventing certainty.
     `guest_evidence` is "alive", "offline", or None (unknown).
+
+    Auto-pause wake flow: InstaBox pauses inactive VMs and an SSH connection
+    attempt resumes them (verified live), while an explicitly powered-off VM
+    refuses with `provider_stopped` and cannot be woken. When timeouts reach
+    the sleep threshold on a wake-eligible, idle-pause-possible node, instead
+    of terminal probable-SLEEPING the classifier opens a bounded wake episode
+    (`wake_attempts` = attempts already made in this episode, from the
+    previous latest row): attempt 1 -> AUTO_PAUSED, further timeouts ->
+    WAKE_PENDING, transient SSH responses mid-episode -> RESUMING. Exhausting
+    `wake_max_attempts` falls through to the pre-existing probable-sleep /
+    SUSPECT outcomes (never UNAVAILABLE from wake timeouts alone). Auth/config
+    failures and guest-alive evidence abort the episode before this logic;
+    `provider_stopped` never enters it.
     """
     lifecycle = str(node.get("lifecycleState") or "REGISTERED").upper()
     provider = str(provider_state or "unknown").strip().lower()
@@ -176,6 +219,18 @@ def classify(node: dict, probe: ProbeResult | None, *, provider_state: str | Non
     if probe.category == "timeout":
         if consecutive_timeouts >= config.sleep_timeout_threshold:
             if _idle_pause_possible(node):
+                if config.wake_enabled and _wake_eligible(node):
+                    attempts = wake_attempts + 1
+                    if attempts < max(1, config.wake_max_attempts):
+                        if attempts <= 1:
+                            return Classification("AUTO_PAUSED", "timeout", True, "auto_pause_suspected",
+                                                  f"{consecutive_timeouts} consecutive SSH timeouts on a wake-eligible "
+                                                  "node; suspected provider auto-pause — controlled wake attempt 1 "
+                                                  "recorded (SSH attempt triggers provider resume), verifying within "
+                                                  "the resume window")
+                        return Classification("WAKE_PENDING", "timeout", True, "wake_pending",
+                                              f"wake attempt {attempts} still timing out; resume pending "
+                                              f"(attempts {attempts}/{config.wake_max_attempts})")
                 return Classification("SLEEPING", "timeout", False, "timeout_probable_sleep",
                                       f"{consecutive_timeouts} consecutive SSH timeouts and idle-pause is possible; "
                                       "classified probable-sleeping, probing stopped (sleeping is not failure)")
@@ -192,6 +247,14 @@ def classify(node: dict, probe: ProbeResult | None, *, provider_state: str | Non
         return Classification("UNAVAILABLE", probe.category, True, probe.category,
                               f"{failures} consecutive ssh {probe.category} failures with guest offline "
                               "(independent evidence) and idle-pause not possible")
+    if (config.wake_enabled and wake_attempts >= 1 and _wake_eligible(node)
+            and _idle_pause_possible(node)
+            and probe.category in WAKE_TRANSIENT_CATEGORIES
+            and wake_attempts + 1 < max(1, config.wake_max_attempts)):
+        attempts = wake_attempts + 1
+        return Classification("RESUMING", probe.category, True, "resuming",
+                              f"ssh {probe.category} during wake episode attempt {attempts}; "
+                              "management path responding transiently — resume in progress, verifying")
     detail = probe.detail or f"ssh probe failed: {probe.category}"
     if failures >= config.sleep_timeout_threshold:
         detail += ("; repeated management-path failures do not by themselves prove VM "
@@ -412,15 +475,101 @@ def with_staleness(row: dict, now: datetime, config: MonitorConfig) -> dict:
     return out
 
 
+def _coerce_datetime(value) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str) and value:
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    return None
+
+
+class WakeLeaseGuard:
+    """Per-node wake-attempt mutual exclusion over the existing execution lease.
+
+    Scope is ``wake:<node_id>`` in the same lease table (no new table). Only
+    the holder may make controlled wake attempts for a node, so a second
+    worker (loop vs one-shot CLI vs another host) cannot repeatedly wake the
+    same VM. Same-owner active leases are adopted+renewed (e.g. a one-shot
+    check following the loop); another owner's active lease refuses. The
+    episode TTL bounds orphans if the holder dies; release is best-effort.
+    DB errors fail closed (no wake attempt without the guard).
+    """
+
+    def __init__(self, owner: str, db_url_env: str = "NEON_LEASE_DATABASE_URL",
+                 lease_client=None):
+        self.owner = owner
+        self.db_url_env = db_url_env
+        self._lease = lease_client or _exec_lease
+        self._held: dict[str, tuple[str, int]] = {}
+
+    @staticmethod
+    def scope_for(node_id: str) -> str:
+        return f"wake:{node_id}"
+
+    def _call(self, fn, *args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except Exception:  # noqa: BLE001 - fail closed with a structured refusal
+            return {"ok": False, "reason": "database_error"}
+
+    def acquire(self, node_id: str, ttl_seconds: int) -> bool:
+        scope = self.scope_for(node_id)
+        held = self._held.get(node_id)
+        if held:
+            job_id, generation = held
+            res = self._call(self._lease.renew, scope, job_id, self.owner,
+                             generation, int(ttl_seconds), db_url_env=self.db_url_env)
+            if res.get("ok"):
+                return True
+            self._held.pop(node_id, None)  # fenced out or expired; re-evaluate below
+        st = self._call(self._lease.status, scope, db_url_env=self.db_url_env)
+        if st.get("ok") and st.get("found") and st.get("effective_state") == "active":
+            if st.get("owner") != self.owner:
+                return False
+            res = self._call(self._lease.renew, scope, str(st["job_id"]), self.owner,
+                             int(st["generation"]), int(ttl_seconds),
+                             db_url_env=self.db_url_env)
+            if res.get("ok"):
+                self._held[node_id] = (str(st["job_id"]), int(st["generation"]))
+                return True
+            return False
+        job_id = str(uuid.uuid4())
+        res = self._call(self._lease.acquire, scope, job_id, self.owner, self.owner,
+                         int(ttl_seconds), db_url_env=self.db_url_env)
+        if res.get("ok"):
+            self._held[node_id] = (job_id, int(res["generation"]))
+            return True
+        return False
+
+    def release(self, node_id: str) -> bool:
+        held = self._held.pop(node_id, None)
+        if not held:
+            return False
+        job_id, generation = held
+        res = self._call(self._lease.release, self.scope_for(node_id), job_id,
+                         self.owner, generation, db_url_env=self.db_url_env)
+        return bool(res.get("ok"))
+
+
 def evaluate_node(node: dict, prober, *, provider_state: str | None, prev: dict | None,
                   config: MonitorConfig, source: str, now: datetime,
                   do_os: bool = False, do_runtime: bool = False, allow_probe: bool = True,
-                  guest_evidence: str | None = None) -> dict:
+                  guest_evidence: str | None = None, wake_guard=None) -> dict:
     """Classify one node (probing only when allowed) into a latest-row dict.
 
     allow_probe=False is classify-only mode: no network traffic at all, used
     for safe soak/audit runs where waking a possibly-sleeping VM cannot be
-    ruled out.
+    ruled out (wake episodes therefore only advance when probing is allowed).
+
+    Wake episodes (suspected provider auto-pause) are tracked via the
+    previous latest row's metrics (wake_attempts/wake_started_at). When a
+    probe could start or continue an episode, `wake_guard` (if given) must
+    first acquire the per-node wake lease; refusal returns a blocked row
+    preserving previous health/counters without probing.
     """
     pre = classify(node, None, provider_state=provider_state, consecutive_timeouts=0, config=config,
                    guest_evidence=guest_evidence)
@@ -429,20 +578,88 @@ def evaluate_node(node: dict, prober, *, provider_state: str | None, prev: dict 
     if guest_evidence:
         metrics["guest_evidence"] = str(guest_evidence).strip().lower()
     runtime_state = "skipped"
-    if pre.probe_allowed and allow_probe:
-        probe = prober.probe()
     prev_timeouts = int((prev or {}).get("consecutive_timeouts") or 0)
     prev_failures = int((prev or {}).get("consecutive_failures") or 0)
+    prev_metrics = (prev or {}).get("metrics") or {}
+    episode_active = (prev or {}).get("health_state") in WAKE_HEALTH_STATES
+    prev_attempts = int(prev_metrics.get("wake_attempts") or 0) if episode_active else 0
+    prev_started = prev_metrics.get("wake_started_at") if episode_active else None
+    wake_held = False
+    if (wake_guard is not None and allow_probe and pre.probe_allowed and config.wake_enabled
+            and _wake_eligible(node) and _idle_pause_possible(node)
+            and (episode_active or prev_timeouts >= max(0, config.sleep_timeout_threshold - 1))):
+        ttl = config.wake_max_attempts * config.resume_timeout_seconds + 60
+        wake_held = wake_guard.acquire(node["nodeId"], ttl)
+        if not wake_held:
+            blocked_metrics = dict(prev_metrics)
+            blocked_metrics.update({"wake_outcome": "blocked_concurrent",
+                                    "wake_blocked_at": now.isoformat()})
+            if guest_evidence:
+                blocked_metrics["guest_evidence"] = str(guest_evidence).strip().lower()
+            return {
+                "node_id": node["nodeId"],
+                "health_state": (prev or {}).get("health_state"),
+                "provider_state": str(provider_state or "unknown").lower(),
+                "ssh_state": (prev or {}).get("ssh_state") or "unknown",
+                "runtime_state": (prev or {}).get("runtime_state") or "skipped",
+                "lifecycle_state": str(node.get("lifecycleState") or "").upper() or None,
+                "failure_category": (prev or {}).get("failure_category"),
+                "failure_detail": (prev or {}).get("failure_detail"),
+                "source": source,
+                "consecutive_failures": prev_failures,
+                "consecutive_timeouts": prev_timeouts,
+                "metrics": blocked_metrics,
+                "observed_at": now,
+                "last_success_at": (prev or {}).get("last_success_at") if prev else None,
+            }
+    if pre.probe_allowed and allow_probe:
+        probe = prober.probe()
     timeouts = prev_timeouts + 1 if (probe and probe.category == "timeout") else 0
     failures = prev_failures + 1 if (probe and probe.category != "ok") else 0
     cls = classify(node, probe, provider_state=provider_state, consecutive_timeouts=timeouts,
-                   config=config, guest_evidence=guest_evidence, consecutive_failures=failures)
+                   config=config, guest_evidence=guest_evidence, consecutive_failures=failures,
+                   wake_attempts=prev_attempts)
     provider_state_out = str(provider_state or "unknown").lower()
     if probe is not None and probe.category == "provider_stopped" and cls.health == "UNAVAILABLE":
         # Record the gateway-derived provider evidence so downstream policy
         # (recovery evidence) sees provider_state=stopped with its source.
         metrics["provider_evidence"] = "ssh_gateway_refused_stopped"
         provider_state_out = "stopped"
+    # --- auto-pause wake episode bookkeeping (metrics only; no new tables) ---
+    if probe is not None and (episode_active or cls.health in WAKE_HEALTH_STATES):
+        attempts_now = prev_attempts + 1
+        started_iso = prev_started or now.isoformat()
+        started_dt = _coerce_datetime(started_iso)
+        duration_s = int((now - started_dt).total_seconds()) if started_dt else 0
+        if cls.health in WAKE_HEALTH_STATES:
+            metrics.update({"wake_state": cls.health, "wake_attempts": attempts_now,
+                            "wake_started_at": started_iso,
+                            "last_wake_attempt_at": now.isoformat()})
+        elif episode_active:
+            outcome = None
+            if probe.category == "ok":
+                outcome = "resumed"
+            elif probe.category == "provider_stopped":
+                outcome = "provider_stopped"
+            elif probe.category == "auth_failed":
+                outcome = "aborted_auth_failed"
+            elif probe.category == "config_error":
+                outcome = "aborted_config_error"
+            elif cls.health == "UNAVAILABLE":
+                outcome = "provider_unavailable"
+            elif str(guest_evidence or "").strip().lower() == "alive":
+                outcome = "aborted_guest_alive"
+            elif attempts_now >= max(1, config.wake_max_attempts):
+                outcome = "wake_timeout" if probe.category == "timeout" else "wake_exhausted"
+            if outcome:
+                metrics.update({"wake_outcome": outcome, "wake_attempts": attempts_now,
+                                "wake_started_at": started_iso,
+                                "last_wake_attempt_at": now.isoformat(),
+                                "wake_duration_seconds": duration_s})
+                if outcome == "resumed":
+                    metrics["resume_duration_seconds"] = duration_s
+                if wake_held and wake_guard is not None:
+                    wake_guard.release(node["nodeId"])
     if probe is not None and probe.category == "ok":
         if do_os and hasattr(prober, "collect_os_text"):
             metrics.update(parse_os_metrics(prober.collect_os_text()))
@@ -480,7 +697,7 @@ def evaluate_node(node: dict, prober, *, provider_state: str | None, prev: dict 
 def run_cycle(nodes: list[dict], prev_map: dict, config: MonitorConfig, *,
               prober_factory, provider_states: dict | None = None, source: str = "scheduler",
               now: datetime | None = None, do_os: bool = False, do_runtime: bool = False,
-              allow_probe: bool = True, guest_evidence: dict | None = None) -> list[dict]:
+              allow_probe: bool = True, guest_evidence: dict | None = None, wake_guard=None) -> list[dict]:
     """Evaluate due nodes with bounded concurrency. Excluded nodes still
     classify (no network) so their latest rows stay meaningful."""
     now = now or datetime.now(timezone.utc)
@@ -497,7 +714,7 @@ def run_cycle(nodes: list[dict], prev_map: dict, config: MonitorConfig, *,
             or guest_evidence.get(node["nodeId"])
         return evaluate_node(node, prober_factory(node), provider_state=pstate, prev=prev,
                              config=config, source=source, now=now, do_os=do_os, do_runtime=do_runtime,
-                             allow_probe=allow_probe, guest_evidence=evidence)
+                             allow_probe=allow_probe, guest_evidence=evidence, wake_guard=wake_guard)
 
     with ThreadPoolExecutor(max_workers=max(1, config.max_workers)) as pool:
         return list(pool.map(work, nodes))

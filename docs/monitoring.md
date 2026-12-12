@@ -53,9 +53,12 @@ Classification rules (pure function, unit-tested):
 - Guest-alive independent evidence (e.g. passive Tailscale `Online`, opt-in
   `--tailscale-evidence`) caps **any** SSH failure at `SUSPECT` with detail
   recorded — the VM is up; only the SSH management path is broken.
-- SSH timeout ×1–2 → `SUSPECT`; ×3+ → `SLEEPING` (probable sleep, probing stops)
-  if the node may idle-pause; else `UNAVAILABLE` **only** with guest-offline
-  independent evidence, otherwise `SUSPECT` (availability unproven).
+- SSH timeout ×1–2 → `SUSPECT`; ×3+ on a wake-eligible, idle-pause-possible
+  node → **auto-pause wake episode** (`AUTO_PAUSED` → `WAKE_PENDING`/`RESUMING`,
+  see below) instead of terminal probable-sleep; with `--no-wake` ×3+ keeps the
+  legacy `SLEEPING` probable-sleep (probing stops). Idle-pause impossible →
+  `UNAVAILABLE` **only** with guest-offline independent evidence, otherwise
+  `SUSPECT` (availability unproven).
 - Refused/DNS/`failed` ×3+ → `UNAVAILABLE` only with guest-offline independent
   evidence **and** idle-pause impossible; with idle-pause possible it stays
   `SUSPECT` (pause vs failure indistinguishable). Provider state
@@ -70,6 +73,28 @@ Classification rules (pure function, unit-tested):
   sees the evidence source. Provider cooldown (`cooldownUntil`, parsed by
   `scripts/lifecycle.py`) is not a monitor input; during cooldown the provider
   state is `paused` → `SLEEPING`, never probed.
+- **Auto-pause wake flow** (InstaBox auto-pauses inactive VMs; an SSH attempt
+  resumes them — verified live; a powered-off VM instead refuses as
+  `provider_stopped` above and is never woken): when timeouts reach the sleep
+  threshold on a wake-eligible (enabled, scheduling-eligible, operational,
+  non-local) idle-pause-possible node, the monitor opens a bounded wake
+  episode — detection probe = attempt 1 (`AUTO_PAUSED`), further timeouts
+  `WAKE_PENDING`, transient SSH responses mid-episode `RESUMING` — retrying
+  every `--resume-timeout-seconds` (default 45) up to `--wake-max-attempts`
+  (default 3). SSH success → `AVAILABLE` (+ OS/runtime checks) with
+  `metrics.wake_outcome=resumed` and `resume_duration_seconds`. Exhaustion
+  falls back to probable-`SLEEPING`/`SUSPECT` with `wake_outcome=wake_timeout|wake_exhausted`
+  — wake timeouts alone **never** become `UNAVAILABLE` (evidence bar unchanged).
+  Auth/config failures and guest-alive evidence abort the episode
+  (`aborted_*`); `provider_stopped` aborts immediately with no retry loop.
+  Attempts/timestamps/duration are recorded in `metrics` (`wake_attempts`,
+  `wake_started_at`, `last_wake_attempt_at`, `wake_outcome`). Wake healths
+  never create recovery jobs. Concurrent workers are excluded by a per-node
+  execution lease (`wake:<node_id>`, existing lease table, `WakeLeaseGuard`;
+  same-owner adopt, other-owner blocked without probing, episode TTL,
+  fenced takeover) on top of the loop flock/leadership. Requires migration
+  `002_wake_states.sql` (widens health/ssh CHECK constraints; also fixes
+  persisting `ssh_state=provider_stopped`). Disable with `--no-wake`.
 - Unknown provider/evidence state stays `UNKNOWN`/`SUSPECT` until a probe plus
   evidence says otherwise — uncertainty is never invented away.
 - Local-controller node → `AVAILABLE`/`BUSY` by lifecycle, `ssh_state=not_applicable`.
@@ -134,7 +159,7 @@ python3 scripts/infra.py monitor node <name> --limit 20 # latest + recent observ
 python3 scripts/infra.py monitor events --limit 50      # state-change events
 python3 scripts/infra.py monitor check --node <name>    # on-demand; sleeping/disabled/maintenance never probed
 python3 scripts/infra.py monitor check --node <name> --os --runtime
-python3 scripts/infra.py monitor run --active-controller [--once] [--provider-state] [--leadership]
+python3 scripts/infra.py monitor run --active-controller [--once] [--provider-state] [--leadership] [--no-wake] [--wake-max-attempts 3] [--resume-timeout-seconds 45]
 make monitor-status
 ```
 
