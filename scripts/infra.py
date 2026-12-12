@@ -1340,6 +1340,7 @@ def build_parser() -> argparse.ArgumentParser:
     m_check.add_argument("--runtime", action="store_true", help="Also collect container-runtime state if SSH succeeds")
     m_check.add_argument("--provider-state", action="store_true", help="Enrich with read-only instabox ls state")
     m_check.add_argument("--tailscale-evidence", action="store_true", help="Enrich with passive Tailscale guest-liveness evidence (never sends traffic to VMs)")
+    m_check.add_argument("--connect-timeout", type=int, help="Per-probe SSH connect timeout seconds (default 10)")
     m_check.add_argument("--no-persist", action="store_true", help="Do not write the observation")
     m_check.add_argument("--no-wake", action="store_true",
                          help="Disable auto-pause wake attempts (classify only, no wake lease)")

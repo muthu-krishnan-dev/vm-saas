@@ -386,4 +386,10 @@ Implemented and tested (no real VM contacted; disposable PG only; not pushed):
   when probing is allowed (`--no-probe` cycles reset episode counters like other
   counters); provider-known `paused` stays never-probed `SLEEPING` (lifecycle
   planner owns explicit wake); live behaviour not re-validated on a VM in this
-  change (safety boundary) — logic is covered by unit + disposable integration.
+  change (safety boundary) —   logic is covered by unit + disposable integration.
+- **Readiness (2026-12-12):** DB-only inspection done (no VM contact) — verdict
+  **READY conditional on operator applying migration 002** (live schema still
+  001-only; exact constraint changes verified by query); `warm_brook` eligible,
+  stale `AVAILABLE`, no leases/processes, 0 jobs baseline. Operator procedure:
+  `docs/wake-validation-runbook.md`. `monitor check` also gained
+  `--connect-timeout` for the validation (was run-only).
