@@ -165,7 +165,11 @@ make monitor-status
 
 Multi-VM supervised operation on Runner A (fleet eligibility snapshot,
 recommended soak intervals, systemd + external heartbeat watcher, operator
-enable procedure): `docs/fleet-monitoring-readiness.md`. Scheduler delays
+enable procedure): `docs/fleet-monitoring-readiness.md`. Fleet rotation &
+activity-persistence experiment (wake policies incl. `none`/`manual`/
+`next_candidate`, bounded activity agent, 2–3 h randomised controller
+rotation; simulation tested, live phases not executed):
+`docs/rotation-experiment.md`. Scheduler delays
 are owned by `fleet_monitor.schedule_delay`: wake healths retry after the
 resume window; a row whose wake episode exhausted (`wake_timeout`/
 `wake_exhausted`) cools down for `excluded_interval × 4` (cap

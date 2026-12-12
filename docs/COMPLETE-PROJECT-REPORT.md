@@ -451,3 +451,14 @@ Exact-environment preflight commands and log/stop/recovery operations are
 documented there; extracted unit passes `systemd-analyze verify`.
 **Readiness:** deployment-ready conditional on the operator provisioning
 the scoped InstaBox key file; nothing started or pushed.
+
+## 18. Addendum 2026-12-12 — fleet rotation & activity-persistence experiment
+
+Implemented (simulation-tested only; **no VM contacted, no live migration, nothing pushed**; detail `docs/rotation-experiment.md`):
+
+- **Wake policies:** `monitor run|check --wake-policy episode|none|manual|next_candidate` (default `episode` = legacy behaviour unchanged). Only `episode` wakes from the loop; rotation defaults to `NONE` and may wake at most one selected candidate once, under a global `rotation-wake` lease.
+- **Activity agent** (`scripts/activity_agent.py`, `infra.py activity status|run|stop`): standalone bounded CPU (duty-cycled, % of one core) / memory workload with hard caps (25% / 512 MiB / 180 min), library defaults disabled, `--dry-run`, SIGTERM-clean, flock single-instance, reports actual CPU/RSS. Never auto-started by monitor/rotation.
+- **Rotation** (`scripts/rotation.py`, `infra.py rotation status|plan|candidate|history|run`, dry-run default): randomised persisted 2–3 h schedule (seedable RNG, created once), registry-driven candidate selection (excludes disabled/maintenance/ineligible/non-controller/local/current/`vm_lin`, missing `ANSIBLE_RUNNER` default capability, incomplete SSH, cooldown; least-used, no immediate repeat), readiness from persisted evidence (fresh AVAILABLE/BUSY needs no wake), handover via existing `controller` lease generation fencing with restore-on-failure, interrupted-state recovery, full history. No recovery jobs touched.
+- **Migration:** `db/control_migrations/002_rotation.sql` (rotation_state singleton + handover history). **Not applied live**; operator applies via `make recovery-migrate`.
+- **Tests:** activity 12, rotation unit 28, gated disposable-PG rotation integration (schedule persistence, gen+1 takeover, old-leader fencing, duplicate refusal, mutex exclusivity, DB-down safety) wired into `run_all.sh`; full suite PASS (see commit).
+- **Evidence separation:** activity-agent effect on InstaBox auto-pause **not validated on a real VM** (Phase B procedure in the doc, warm_brook only, not executed); multi-VM rotation **not validated live** (Phase D needs separate approval). Passing simulation establishes logic only.

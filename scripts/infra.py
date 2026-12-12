@@ -13,8 +13,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import add_ssh_host
+import activity_agent
 import fleet_monitor as monitor
 import leadership
+import rotation as rotation_mod
 import lease as exec_lease
 import recovery_executor
 import recovery_jobs
@@ -365,7 +367,8 @@ def _monitor_store(args):
     return monitor.MonitoringStore(registry.connect(args.monitor_db_url_env), args.monitor_schema)
 
 
-def _monitor_config(args) -> monitor.MonitorConfig:
+def _monitor_config(args, one_shot: bool = False) -> monitor.MonitorConfig:
+    policy = getattr(args, "wake_policy", None) or "episode"
     return monitor.MonitorConfig(
         schema=args.monitor_schema,
         ssh_interval=getattr(args, "ssh_interval", None) or 120,
@@ -375,7 +378,9 @@ def _monitor_config(args) -> monitor.MonitorConfig:
         stale_after=getattr(args, "stale_after", None) or 900,
         connect_timeout=getattr(args, "connect_timeout", None) or 10,
         max_workers=getattr(args, "max_workers", None) or 4,
-        wake_enabled=not getattr(args, "no_wake", False),
+        wake_enabled=(monitor.resolve_wake_enabled(policy, one_shot=one_shot)
+                      and not getattr(args, "no_wake", False)),
+        wake_policy=policy,
         wake_max_attempts=getattr(args, "wake_max_attempts", None) or 3,
         resume_timeout_seconds=getattr(args, "resume_timeout_seconds", None) or 45,
     )
@@ -497,7 +502,7 @@ def cmd_monitor_check(args) -> int:
     import datetime as dt
     _monitor_load_env()
     _recovery_load_env()
-    cfg = _monitor_config(args)
+    cfg = _monitor_config(args, one_shot=True)
     with connect(args) as rconn:
         node = registry.get_node(rconn, args.schema, args.node, include_deleted=True)
     if not node:
@@ -538,6 +543,239 @@ def cmd_leadership_status(args) -> int:
     return 0 if result.get("ok") else 2
 
 
+# --- Activity agent (bounded CPU/memory experiment; independent of controller) ---
+
+def cmd_activity_status(args) -> int:
+    emit({"ok": True, **activity_agent.agent_status()})
+    return 0
+
+
+def cmd_activity_run(args) -> int:
+    config = activity_agent.ActivityConfig(
+        cpu_percent=args.cpu_percent, memory_mb=args.memory_mb,
+        duration_minutes=args.duration_minutes)
+    try:
+        if args.dry_run:
+            emit(activity_agent.dry_run_report(config))
+            return 0
+        summary = activity_agent.ActivityAgent(config).run(
+            emit=lambda line: print(line, file=sys.stderr))
+    except activity_agent.ActivityError as exc:
+        emit({"ok": False, "error": str(exc)})
+        return 2
+    emit({"ok": True, "summary": summary})
+    return 0
+
+
+def cmd_activity_stop(args) -> int:
+    emit({"ok": True, **activity_agent.stop_agent()})
+    return 0
+
+
+# --- Controller rotation (experiment; dry-run default, one candidate max) ---
+
+def _rotation_load_env() -> None:
+    _monitor_load_env()
+    _recovery_load_env()
+
+
+def _rotation_store(args):
+    return rotation_mod.RotationStore(registry.connect(args.control_db_url_env),
+                                      args.control_schema)
+
+
+def _rotation_config(args) -> rotation_mod.RotationConfig:
+    return rotation_mod.RotationConfig(
+        min_interval_seconds=args.min_interval_seconds,
+        max_interval_seconds=args.max_interval_seconds,
+        wake_policy=(args.wake_policy or "NONE").upper(),
+        required_capability=args.required_capability or "ANSIBLE_RUNNER",
+        transfer_timeout_seconds=args.transfer_timeout_seconds)
+
+
+def _rotation_inputs(args):
+    """Registry nodes + latest monitoring rows (read-only; never probes)."""
+    with connect(args) as rconn:
+        nodes = registry.list_nodes(rconn, args.schema, include_deleted=False)
+    store = _monitor_store(args)
+    try:
+        latest = store.fetch_latest()
+    finally:
+        store.conn.close()
+    return nodes, latest
+
+
+def _rotation_resolve_current(args, nodes, state) -> str | None:
+    if getattr(args, "current_node", None):
+        return args.current_node
+    if state and state.get("current_controller"):
+        return state["current_controller"]
+    for node in nodes:
+        if monitor.is_local_node(node):
+            return node.get("nodeId")
+    return None
+
+
+def cmd_rotation_status(args) -> int:
+    import datetime as dt
+    _rotation_load_env()
+    store = _rotation_store(args)
+    try:
+        state = store.load_state()
+        counts = store.counts_by_candidate()
+    finally:
+        store.close()
+    nodes, latest = _rotation_inputs(args)
+    _rotation_load_env()
+    leader = leadership.leadership_status(db_url_env=args.control_db_url_env)
+    current_id = _rotation_resolve_current(args, nodes, state)
+    cfg = _rotation_config(args)
+    now = dt.datetime.now(dt.timezone.utc)
+    plan = rotation_mod.plan_rotation(
+        state, nodes, latest, now=now, config=cfg,
+        current_controller_id=current_id,
+        history_counts=counts, rng=__import__("random").Random(0))
+    sessions = {nid: rotation_mod.session_summary(nid, latest.get(nid))
+                for nid in ([current_id] if current_id else []) +
+                ([plan.get("candidate_id")] if plan.get("candidate_id") else [])}
+    emit({"ok": True, "rotation_state": state, "leadership": leader,
+          "plan": plan, "candidate_handover_counts": counts, "sessions": sessions,
+          "note": "status uses persisted observations only; no VM is probed or woken"})
+    return 0
+
+
+def cmd_rotation_plan(args) -> int:
+    import datetime as dt
+    import random as _random
+    _rotation_load_env()
+    store = _rotation_store(args)
+    try:
+        state = store.load_state()
+        counts = store.counts_by_candidate()
+    finally:
+        store.close()
+    nodes, latest = _rotation_inputs(args)
+    cfg = _rotation_config(args)
+    rng = _random.Random(args.schedule_seed) if args.schedule_seed is not None else _random.Random(0)
+    plan = rotation_mod.plan_rotation(
+        state, nodes, latest, now=dt.datetime.now(dt.timezone.utc), config=cfg,
+        current_controller_id=_rotation_resolve_current(args, nodes, state),
+        history_counts=counts, rng=rng)
+    emit({"ok": True, "dry_run": True, "plan": plan,
+          "note": "plan is read-only: no schedule persisted, no wake, no leadership change"})
+    return 0
+
+
+def cmd_rotation_candidate(args) -> int:
+    import datetime as dt
+    import random as _random
+    _rotation_load_env()
+    store = _rotation_store(args)
+    try:
+        state = store.load_state()
+        counts = store.counts_by_candidate()
+    finally:
+        store.close()
+    nodes, latest = _rotation_inputs(args)
+    cfg = _rotation_config(args)
+    rng = _random.Random(args.schedule_seed) if args.schedule_seed is not None else _random.Random(0)
+    current_id = _rotation_resolve_current(args, nodes, state)
+    candidate, excluded = rotation_mod.select_candidate(
+        nodes, cfg, current_controller_id=current_id,
+        now=dt.datetime.now(dt.timezone.utc),
+        last_candidate=(state or {}).get("last_candidate"),
+        last_failed_candidate=(state or {}).get("last_candidate"),
+        last_failed_at=(state or {}).get("last_candidate_failed_at"),
+        history_counts=counts, rng=rng)
+    ready, reason = (rotation_mod.readiness(
+        latest.get(candidate["nodeId"]), now=dt.datetime.now(dt.timezone.utc),
+        stale_after_seconds=cfg.stale_after_seconds) if candidate else (False, "no_candidate"))
+    emit({"ok": True, "dry_run": True,
+          "candidate_id": candidate.get("nodeId") if candidate else None,
+          "candidate_ready": ready, "readiness_reason": reason,
+          "excluded": excluded,
+          "note": "preview only: nothing persisted, nobody woken"})
+    return 0
+
+
+def cmd_rotation_history(args) -> int:
+    _rotation_load_env()
+    store = _rotation_store(args)
+    try:
+        history = store.list_history(args.limit)
+        state = store.load_state()
+    finally:
+        store.close()
+    emit({"ok": True, "rotation_state": state, "count": len(history), "history": history})
+    return 0
+
+
+def cmd_rotation_run(args) -> int:
+    import datetime as dt
+    import random as _random
+    import socket as _socket
+    if args.execute and args.dry_run:
+        emit({"ok": False, "error": "choose --execute or --dry-run, not both"})
+        return 2
+    _rotation_load_env()
+    cfg = _rotation_config(args)
+    try:
+        cfg.validate()
+    except rotation_mod.RotationError as exc:
+        emit({"ok": False, "error": str(exc)})
+        return 2
+    nodes, latest = _rotation_inputs(args)
+    store = _rotation_store(args)
+    try:
+        state = store.load_state()
+        rng = _random.Random(args.schedule_seed) if args.schedule_seed is not None else _random.Random()
+        now = dt.datetime.now(dt.timezone.utc)
+        current_id = _rotation_resolve_current(args, nodes, state)
+        dry_run = not args.execute
+        ops = wake_fn = wake_mutex = None
+        mon_store = None
+        if not dry_run:
+            identity = _socket.gethostname()
+            ops = rotation_mod.LeaseLeadershipOps(
+                owner=identity, runner_id=identity,
+                db_url_env=args.control_db_url_env)
+            wake_mutex = rotation_mod.RotationWakeMutex(
+                owner=identity, db_url_env=args.control_db_url_env)
+            mon_cfg = monitor.MonitorConfig(wake_policy="episode")
+            mon_store = _monitor_store(args)
+
+            def wake_fn(candidate, prev_row, _cfg=mon_cfg, _store=mon_store):  # noqa: B023
+                import datetime as _dt
+                prev_map = {candidate["nodeId"]: prev_row} if prev_row else {}
+                prober = monitor.SshProber(candidate, _cfg)
+                row = monitor.evaluate_node(
+                    candidate, prober, provider_state=None, prev=prev_row,
+                    config=_cfg, source="rotation_wake",
+                    now=_dt.datetime.now(_dt.timezone.utc),
+                    wake_guard=monitor.WakeLeaseGuard(
+                        owner=identity, db_url_env=args.control_db_url_env))
+                _store.persist_batch([row], prev_map, _cfg)
+                return row
+
+        try:
+            result = rotation_mod.execute_rotation(
+                store, nodes=nodes, latest_by_id=latest, now=now, config=cfg,
+                current_controller_id=current_id, leadership_ops=ops,
+                wake_fn=wake_fn, wake_mutex=wake_mutex, dry_run=dry_run, rng=rng)
+        except rotation_mod.RotationError as exc:
+            emit({"ok": False, "error": str(exc)})
+            return 2
+        finally:
+            if mon_store is not None:
+                mon_store.conn.close()
+    finally:
+        store.close()
+    emit({"ok": True, "dry_run": dry_run, "result": result,
+          "note": ("dry-run: no state persisted, no wake, no leadership change"
+                   if dry_run else "real rotation step executed under leadership fencing")})
+    return 0 if result.get("ok") else 2
+
+
 def cmd_monitor_run(args) -> int:
     import datetime as dt
     import random as _random
@@ -575,6 +813,7 @@ def cmd_monitor_run(args) -> int:
               f"ttl={args.leadership_ttl}s", file=_sys.stderr)
     _recovery_load_env()
     wake_guard = _wake_guard(args, cfg)
+    print(f"monitor: wake_policy={cfg.wake_policy} wake_enabled={cfg.wake_enabled}", file=_sys.stderr)
     due: dict[str, dt.datetime] = {}
     last_os: dict[str, dt.datetime] = {}
     last_runtime: dict[str, dt.datetime] = {}
@@ -1335,6 +1574,10 @@ def build_parser() -> argparse.ArgumentParser:
     m_check.add_argument("--no-persist", action="store_true", help="Do not write the observation")
     m_check.add_argument("--no-wake", action="store_true",
                          help="Disable auto-pause wake attempts (classify only, no wake lease)")
+    m_check.add_argument("--wake-policy", choices=sorted(monitor.WAKE_POLICIES), default="episode",
+                         help="Wake policy: episode=legacy automatic wake episodes (default), "
+                              "none=never wake, manual=only this explicit one-shot check may wake, "
+                              "next_candidate=monitor never wakes (rotation owns candidate wake)")
     m_check.add_argument("--wake-max-attempts", type=int, help="Bounded wake attempts per episode (default 3)")
     m_check.add_argument("--resume-timeout-seconds", type=int, help="Seconds between wake attempts (default 45)")
     m_check.add_argument("--wake-db-url-env", default=leadership.DEFAULT_DB_URL_ENV,
@@ -1367,6 +1610,10 @@ def build_parser() -> argparse.ArgumentParser:
     m_run.add_argument("--runner-id", help="Leadership identity (default: hostname)")
     m_run.add_argument("--no-wake", action="store_true",
                        help="Disable auto-pause wake attempts (suspected auto-pause stays probable-SLEEPING)")
+    m_run.add_argument("--wake-policy", choices=sorted(monitor.WAKE_POLICIES), default="episode",
+                       help="Wake policy: episode=legacy automatic wake episodes (default), "
+                            "none=never wake any VM, manual=loop never wakes (one-shot check only), "
+                            "next_candidate=loop never wakes (rotation owns the single candidate wake)")
     m_run.add_argument("--wake-max-attempts", type=int, help="Bounded wake attempts per episode (default 3)")
     m_run.add_argument("--resume-timeout-seconds", type=int, help="Seconds between wake attempts (default 45)")
     m_run.add_argument("--wake-db-url-env", default=leadership.DEFAULT_DB_URL_ENV,
@@ -1437,6 +1684,62 @@ def build_parser() -> argparse.ArgumentParser:
     ld_status.add_argument("--leadership-db-url-env", default=leadership.DEFAULT_DB_URL_ENV,
                            help="Env var holding the control DB URL for the leadership lease")
     ld_status.set_defaults(func=cmd_leadership_status)
+
+    act = sub.add_parser("activity", help="Lightweight CPU/memory activity agent (auto-pause experiment; never auto-started)")
+    act_sub = act.add_subparsers(dest="activity_command", required=True)
+    a_status = act_sub.add_parser("status", help="Running agent's actual CPU/memory consumption (local state only)")
+    a_status.set_defaults(func=cmd_activity_status)
+    a_run = act_sub.add_parser("run", help="Run bounded workload in foreground (explicit operator invocation only)")
+    a_run.add_argument("--duration-minutes", type=float, default=120.0,
+                       help="Bounded duration in minutes, max 180 (default 120)")
+    a_run.add_argument("--cpu-percent", type=float, default=2.0,
+                       help="CPU percent of one core, max 25 (default 2; 0=disabled)")
+    a_run.add_argument("--memory-mb", type=int, default=64,
+                       help="Held memory in MiB, max 512 (default 64; 0=disabled)")
+    a_run.add_argument("--dry-run", action="store_true", help="Print planned workload/limits and exit")
+    a_run.set_defaults(func=cmd_activity_run)
+    a_stop = act_sub.add_parser("stop", help="SIGTERM the running activity agent")
+    a_stop.set_defaults(func=cmd_activity_stop)
+
+    def _add_rotation_conns(p):
+        p.add_argument("--schema", default=registry.DEFAULT_SCHEMA)
+        p.add_argument("--db-url-env", default=registry.DEFAULT_DB_URL_ENV)
+        p.add_argument("--monitor-schema", default=monitor.DEFAULT_SCHEMA)
+        p.add_argument("--control-schema", default=rotation_mod.DEFAULT_SCHEMA)
+        p.add_argument("--control-db-url-env", default=rotation_mod.CONTROL_DB_URL_ENV)
+        p.add_argument("--min-interval-seconds", type=int, default=7200)
+        p.add_argument("--max-interval-seconds", type=int, default=10800)
+        p.add_argument("--wake-policy", choices=["NONE", "NEXT_CANDIDATE", "MANUAL"], default="NONE",
+                       help="Rotation wake policy (default NONE: never wake)")
+        p.add_argument("--required-capability", default="ANSIBLE_RUNNER",
+                       help="Registry capability a candidate must hold (default ANSIBLE_RUNNER)")
+        p.add_argument("--transfer-timeout-seconds", type=int, default=120)
+        p.add_argument("--schedule-seed", type=int, help="Seed for schedule drawing (only matters when creating the schedule)")
+        p.add_argument("--current-node", help="Node ID of the current controller (default: persisted state, else local node)")
+
+    rot = sub.add_parser("rotation", help="Controller rotation experiment (dry-run default; one candidate max)")
+    rot_sub = rot.add_subparsers(dest="rotation_command", required=True)
+    rot_status = rot_sub.add_parser("status", help="Schedule/leadership/plan/session evidence (read-only, no probes)")
+    _add_rotation_conns(rot_status)
+    rot_status.set_defaults(func=cmd_rotation_status)
+    rot_plan = rot_sub.add_parser("plan", help="Preview the next rotation decision (read-only)")
+    _add_rotation_conns(rot_plan)
+    rot_plan.add_argument("--dry-run", action="store_true", help="Accepted for clarity; plan is always dry-run")
+    rot_plan.set_defaults(func=cmd_rotation_plan)
+    rot_candidate = rot_sub.add_parser("candidate", help="Preview candidate selection (read-only)")
+    _add_rotation_conns(rot_candidate)
+    rot_candidate.set_defaults(func=cmd_rotation_candidate)
+    rot_history = rot_sub.add_parser("history", help="Persisted handover history")
+    _add_rotation_conns(rot_history)
+    rot_history.add_argument("--limit", type=int, default=50)
+    rot_history.set_defaults(func=cmd_rotation_history)
+    rot_run = rot_sub.add_parser("run", help="Execute one rotation step (dry-run unless --execute)")
+    _add_rotation_conns(rot_run)
+    rot_run.add_argument("--dry-run", action="store_true", help="Preview only (the default behaviour)")
+    rot_run.add_argument("--execute", action="store_true",
+                         help="Perform the real step under leadership fencing; "
+                              "wake only under --wake-policy NEXT_CANDIDATE, at most one candidate")
+    rot_run.set_defaults(func=cmd_rotation_run)
 
     inv = sub.add_parser("inventory", help="Generate and reconcile inventory")
     inv_sub = inv.add_subparsers(dest="inventory_command", required=True)

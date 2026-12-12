@@ -12,6 +12,8 @@ python3 tests/test_fleet_monitor.py
 python3 tests/test_recovery.py
 python3 tests/test_recovery_executor.py
 python3 tests/test_leadership.py
+python3 tests/test_activity_agent.py
+python3 tests/test_rotation.py
 if [ "${INFRA_REGISTRY_INTEGRATION_TEST:-}" = "1" ]; then
   python3 tests/test_infra_registry_integration.py
 else
@@ -32,6 +34,11 @@ if [ "${INFRA_WAKE_INTEGRATION_TEST:-}" = "1" ]; then
   python3 tests/test_wake_integration.py
 else
   echo "SKIP wake-integration: set INFRA_WAKE_INTEGRATION_TEST=1 (requires disposable localhost DB)"
+fi
+if [ "${INFRA_ROTATION_INTEGRATION_TEST:-}" = "1" ]; then
+  python3 tests/test_rotation_integration.py
+else
+  echo "SKIP rotation-integration: set INFRA_ROTATION_INTEGRATION_TEST=1 (requires disposable localhost DB)"
 fi
 ./tests/test_inventory_graph.sh
 ./tests/test_syntax.sh

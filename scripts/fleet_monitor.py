@@ -66,8 +66,35 @@ class MonitorConfig:
     resume_gap_threshold: int = 60     # wall-vs-monotonic drift (s) treated as a sandbox pause/resume
     resume_stall_threshold: int = 90   # wall gap (s) between loop iterations treated as a stall/resume
     wake_enabled: bool = True            # controlled SSH wake attempts for suspected auto-pause
+    wake_policy: str = "episode"         # episode|none|manual|next_candidate (see resolve_wake_enabled)
     wake_max_attempts: int = 3           # bounded wake attempts per episode (incl. detection probe)
     resume_timeout_seconds: int = 45     # wait between wake attempts (resume window / retry interval)
+
+
+WAKE_POLICIES = {"episode", "none", "manual", "next_candidate"}
+
+
+def resolve_wake_enabled(policy: str, *, one_shot: bool = False) -> bool:
+    """Map an explicit wake policy to the classifier's wake_enabled flag.
+
+    - ``episode`` (default, legacy): automatic bounded wake episodes in the
+      monitor loop and in one-shot checks — historic behaviour, unchanged.
+    - ``none``: never wake (loop or check).
+    - ``manual``: only an explicit one-shot ``monitor check`` on a named
+      node may wake; the loop never does.
+    - ``next_candidate``: the monitor loop/checks never wake fleet-wide;
+      waking is owned solely by controller rotation for its single
+      selected candidate (see scripts/rotation.py).
+    """
+    if policy == "episode":
+        return True
+    if policy == "none":
+        return False
+    if policy == "manual":
+        return bool(one_shot)
+    if policy == "next_candidate":
+        return False
+    raise MonitorError(f"unknown wake policy: {policy!r} (expected one of {sorted(WAKE_POLICIES)})")
 
 
 @dataclass
