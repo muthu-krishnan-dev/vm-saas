@@ -17,10 +17,11 @@ operational (constraints, reproduction, file map).
 
 - Repo: `/data/home/infra-management`, branch `development`, remote
   `origin=https://github.com/muthu-krishnan-dev/vm-saas.git`.
-- HEAD `2ac6467`; **7 local commits ahead of `origin/development`, nothing pushed**
+- HEAD `7b36e2b`; **9 local commits ahead of `origin/development`, nothing pushed**
   (push requires operator approval):
   `bda7018` Phase D2/E/H checkpoint · `c153fbe` leadership ·
-  `b4b4492` provider-stopped + schedule --explain · `2ac6467` docs.
+  `b4b4492` provider-stopped + schedule --explain · `2ac6467` docs ·
+  `07a5784` this report · `7b36e2b` auto-pause wake flow (§15).
   Earlier: `97a09df`, `666fbff`, `101a41a`, `168e407`.
 - Working tree clean. Secrets (`secrets/*.env`, `secrets/ssh/`) and generated
   inventory (`inventory/generated/hosts.yml`) are gitignored/untracked — never commit.
@@ -33,6 +34,7 @@ operational (constraints, reproduction, file map).
 | `db/migrations/002_fix_updated_at.sql` | `649a9d1491fa` | updated_at trigger fix |
 | `db/migrations/003_desired_state.sql` | `ff8f27d026c4` | desired-vs-observed state |
 | `db/monitoring_migrations/001_monitoring_core.sql` | `2479f7195104` | `node_health_latest`, `health_observations`, `health_state_events` |
+| `db/monitoring_migrations/002_wake_states.sql` | `d9635a48320b` | Widens health/ssh CHECKs (+ wake states, +`provider_stopped` ssh_state); **file only, not applied live** (§15) |
 | `db/control_migrations/001_recovery_jobs.sql` | `21b6dea07bc1` | `infra_control.recovery_jobs` + active-job partial unique index |
 
 ### Neon schemas (live)
@@ -188,8 +190,9 @@ evidence, which is the intended safety property.
 ## 7. Automated tests — inventory and last results
 
 Runner: `./tests/run_all.sh`. Last full run **2026-12-12: PASS all tests**
-(unit/shell gates). Gated disposable suites last run **2026-12-11: PASS, rc=0, 0 FAILs**
-(container removed, live schemas untouched).
+(unit/shell gates), and **PASS rc=0 with all disposable gates enabled**
+(registry integration, recovery/executor E2E, leadership + wake integration;
+container removed afterwards, live schemas untouched).
 
 | File | Kind | Gate env | Tests | Last result |
 |---|---|---|---|---|
@@ -200,8 +203,8 @@ Runner: `./tests/run_all.sh`. Last full run **2026-12-12: PASS all tests**
 | `tests/test_infra_inventory.py` | unit | — | 5 | PASS |
 | `tests/test_remove_ssh_host.py` | unit | — | 8 | PASS |
 | `tests/test_infra_sync_defaults.py` | unit | — | 10 | PASS |
-| `tests/test_fleet_monitor.py` | unit (`FakeProber`) | — | 52 | PASS |
-| `tests/test_recovery.py` | unit (policy + fake store) | — | 14 | PASS |
+| `tests/test_fleet_monitor.py` | unit (`FakeProber`) | — | 72 | PASS |
+| `tests/test_recovery.py` | unit (policy + fake store) | — | 15 | PASS |
 | `tests/test_recovery_executor.py` | unit | — | 12 | PASS |
 | `tests/test_leadership.py` | unit (fake lease) | — | 17 | PASS |
 | `tests/test_lease.py` | lease client (against lease env if present) | — | 4 | PASS |
@@ -210,6 +213,7 @@ Runner: `./tests/run_all.sh`. Last full run **2026-12-12: PASS all tests**
 | `tests/test_recovery_e2e_integration.py` | E2E disposable schemas `e2e_reg/mon/ctl_*` | `INFRA_RECOVERY_E2E_TEST=1` | suite | PASS — exactly 1 job for eligible node, dedup/cooldown, guest-alive/stale/disabled/ineligible skips, claim + expired-claim recovery |
 | `tests/test_recovery_executor_e2e_integration.py` | E2E disposable | `INFRA_RECOVERY_E2E_TEST=1` | suite | PASS — SUCCEEDED=3/FAILED=3 persisted (success, fencing, retry→manual, manual-action, verify-retry, stale-revalidation) |
 | `tests/test_leadership_integration.py` | DB integration, disposable `infra_control` | `INFRA_LEADERSHIP_INTEGRATION_TEST=1` + `INFRA_LEADERSHIP_TEST_DATABASE_URL` (localhost only) | 19 checks | PASS — single leader, takeover gen 2, reclaim fencing, adopt/refuse, release→gen 3 |
+| `tests/test_wake_integration.py` | DB integration, disposable monitoring+control schemas (001+002) | `INFRA_WAKE_INTEGRATION_TEST=1` + `INFRA_WAKE_TEST_DATABASE_URL` (localhost only) | 19 checks | PASS — persisted SUSPECT→AUTO_PAUSED→WAKE_PENDING→AVAILABLE, lease release, cross-worker block, provider-stopped persistence+reset, generation-2 fencing (§15) |
 
 Notes on coverage highlights: monitor suite includes classification matrix, evidence-gating
 (§13), provider-stopped (Priority C, +5), counters per category, resume-gap (drift + stall),
@@ -223,8 +227,8 @@ acquires+holds gen 2 → `execute --leadership` adopts gen 2 → other-identity 
 docker run -d --rm --name infra-e2e-pg -e POSTGRES_PASSWORD=e2e -e POSTGRES_DB=e2edb \
   -p 127.0.0.1:55432:5432 postgres:16-alpine
 DISP="postgresql://postgres:e2e@127.0.0.1:55432/e2edb"
-INFRA_RECOVERY_E2E_TEST=1 INFRA_LEADERSHIP_INTEGRATION_TEST=1 INFRA_REGISTRY_INTEGRATION_TEST=1 \
-INFRA_LEADERSHIP_TEST_DATABASE_URL="$DISP" NEON_REGISTRY_DATABASE_URL="$DISP" \
+INFRA_RECOVERY_E2E_TEST=1 INFRA_LEADERSHIP_INTEGRATION_TEST=1 INFRA_REGISTRY_INTEGRATION_TEST=1 INFRA_WAKE_INTEGRATION_TEST=1 \
+INFRA_LEADERSHIP_TEST_DATABASE_URL="$DISP" INFRA_WAKE_TEST_DATABASE_URL="$DISP" NEON_REGISTRY_DATABASE_URL="$DISP" \
 NEON_MONITORING_DATABASE_URL="$DISP" NEON_LEASE_DATABASE_URL="$DISP" ./tests/run_all.sh
 docker stop infra-e2e-pg   # --rm removes it
 ```
@@ -325,7 +329,8 @@ tailscale status --json | <filter HostName=instabox-warm-brook-3886>            
   `vm_lin` resolution; any live disruption or fleet probing; real recovery actions and stopped-VM
   resume path; monitor supervision/retention; exact live cooldown behaviour beyond code evidence.
 
-**Exact next action (operator):** review `bda7018..2ac6467`, decide `vm_lin`, approve push.
+**Exact next action (operator):** review `bda7018..HEAD`, decide `vm_lin`, approve push.
+Then apply `002_wake_states.sql` before running any wake-enabled monitor loop.
 
 ## 15. Addendum 2026-12-12 — InstaBox auto-pause wake/recovery flow
 
