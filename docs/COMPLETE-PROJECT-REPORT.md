@@ -424,3 +424,30 @@ recovery jobs, migration 002 verified applied live (2026-12-12T06:00:52Z).
 - **Still approval-required:** starting the loop, push, `vm_lin` resolution,
   Runner B activation, GCP. Exact next action (operator): run §6.0–6.1
   pre-checks/classify-only trial, then decide on the supervised start.
+
+## 17. Addendum 2026-12-12 — Runner A systemd deployment review
+
+Deployment-correctness review of the §16 systemd proposal (no service
+started, no VM contacted). Findings (verified on Runner A via transient
+`systemd-run` probes): execution user is `user` (uid/gid 1000, home
+`/data/home`) — the first-draft unit had no `User=` and would have run as
+root, where `HOME` is unset and `import psycopg` fails (user site-packages
+under `/data/home/.local`); as `user` all probes pass. Repo/secrets/SSH key/
+known_hosts/state access is correct as `user` (0600/0700 perms). Python is
+`/usr/bin/python3` 3.13.5; binaries resolve as `ssh=/usr/bin/ssh`,
+`instabox=/usr/local/bin/instabox`, `tailscale=/usr/bin/tailscale`.
+**InstaBox auth gap found:** the CLI authenticates only via the ambient
+interactive `INSTABOX_API_KEY` (bare systemd env: `whoami`/`ls` rc=3); with
+the key via `EnvironmentFile` under `User=user` both return rc=0. The unit
+now requires an operator-provisioned least-privilege
+`secrets/instabox-monitor.env` (`machines:read`, 0600) or dropping
+`--provider-state`. Corrected unit in `docs/fleet-monitoring-readiness.md`
+§5: explicit `User=/Group=`, empty `SupplementaryGroups=`, pinned
+`HOME`/`PATH`, required env files, `ExecStartPre` file/import/binary
+checks, `StartLimitBurst=12/600s` sized to outlast the ≤300 s leadership
+TTL after SIGKILL, `TimeoutStopSec=90`, `KillMode=control-group` — systemd
+single-PID + flock + leadership lease keep restarts duplicate-free.
+Exact-environment preflight commands and log/stop/recovery operations are
+documented there; extracted unit passes `systemd-analyze verify`.
+**Readiness:** deployment-ready conditional on the operator provisioning
+the scoped InstaBox key file; nothing started or pushed.

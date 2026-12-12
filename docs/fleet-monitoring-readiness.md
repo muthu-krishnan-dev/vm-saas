@@ -210,25 +210,46 @@ there is no automatic failover to build here.
 
 ### Example unit (operator installs; not deployed by this change)
 
+Deployment-corrected 2026-12-12 (see review below — the first draft had no
+`User=`, no explicit `PATH`, optional env files, and no InstaBox credential,
+and would not have started correctly):
+
 ```ini
 # /etc/systemd/system/infra-monitor.service  (on Runner A only)
 [Unit]
 Description=Infra fleet monitor loop (Runner A, active controller)
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=12
 
 [Service]
 Type=simple
+User=user
+Group=user
+SupplementaryGroups=
 WorkingDirectory=/data/home/infra-management
-EnvironmentFile=-/data/home/infra-management/secrets/neon-registry.env
-EnvironmentFile=-/data/home/infra-management/secrets/neon-monitoring.env
-EnvironmentFile=-/data/home/infra-management/secrets/neon-lease.env
+Environment=HOME=/data/home
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/data/home/infra-management/secrets/neon-registry.env
+EnvironmentFile=/data/home/infra-management/secrets/neon-monitoring.env
+EnvironmentFile=/data/home/infra-management/secrets/neon-lease.env
+EnvironmentFile=/data/home/infra-management/secrets/instabox-monitor.env
+ExecStartPre=/usr/bin/test -r /data/home/infra-management/secrets/ssh/automation_ed25519
+ExecStartPre=/usr/bin/test -r /data/home/infra-management/secrets/ssh/known_hosts
+ExecStartPre=/usr/bin/python3 -c "import psycopg, shutil, sys; sys.exit(0 if shutil.which('ssh') and shutil.which('instabox') else 1)"
 ExecStart=/usr/bin/python3 scripts/infra.py monitor run --active-controller --leadership \
   --ssh-interval 300 --os-interval 600 --runtime-interval 600 \
   --excluded-interval 300 --stale-after 900 --max-workers 2 \
   --provider-state --wake-max-attempts 3 --resume-timeout-seconds 45
 Restart=on-failure
 RestartSec=30
+TimeoutStopSec=90
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+SyslogIdentifier=infra-monitor
 StandardOutput=journal
 StandardError=journal
 
@@ -240,7 +261,77 @@ WantedBy=multi-user.target
 refusal) rather than double-monitor; `Restart=on-failure` will retry a
 genuine leadership loss too — acceptable for the soak, and visible in the
 journal. Secrets load from the existing ignored env files; nothing secret
-is added to the unit.
+is added to the unit. Never add `ProtectHome=yes`/`ReadOnlyPaths` style
+hardening here: the repo, SSH keys, `known_hosts`, and the state lock all
+live under `/data/home` and must stay writable by `user`.
+
+### Deployment correctness review (verified on Runner A, 2026-12-12)
+
+Verified with transient `systemd-run` probes (no monitor started, no VM
+contacted; only exit codes were recorded for credential-bearing calls):
+
+| Item | Finding |
+|---|---|
+| Execution user | Runner A = this host (`instabox-linux-workspace`); the fleet user is `user` (`uid=1000 gid=1000`, home `/data/home`, passwordless sudo for the operator shell). A system unit **without** `User=` runs as **root** — proven broken here: root gets no `HOME`, and `import psycopg` fails (`ModuleNotFoundError`) because psycopg lives in the user site-packages (`/data/home/.local/lib/python3.13/site-packages`). With `User=user`, systemd sets `HOME=/data/home` automatically (also pinned explicitly in the unit) and the import succeeds. `Group=user` is explicit; `SupplementaryGroups=` (empty) drops the interactive `sudo`/`docker` groups the service does not need |
+| Repo + secrets access | `/data/home/infra-management` owned `user:user`; `secrets/` is `0700`, the three Neon env files and `secrets/ssh/automation_ed25519` are `0600 user:user`, `known_hosts` `0644`, `state/` `0700` with `state/monitor.lock` present. All readable (key, known_hosts, env files) and `state/` writable as `user` — verified directly and inside the systemd probe. `ssh` is invoked with an explicit `-i` key path + `UserKnownHostsFile`, so no `~/.ssh` dependency; `accept-new` host-key additions need the writable `secrets/ssh/` dir, which holds |
+| Python | `/usr/bin/python3` (3.13.5, absolute in `ExecStart`). Works only as `user` (user site-packages, above) — hence `ExecStartPre` import/`which` checks fail the start fast instead of crash-looping the loop body. `PYTHONUNBUFFERED=1` keeps cycle logs prompt in the journal |
+| Working directory | `/data/home/infra-management`; code paths (env files, SSH key, lock file) are derived from the script location (`ROOT`), so the unit pins the directory for determinism rather than relying on it |
+| Environment files | The three Neon env files contain only simple `KEY=VALUE` lines (`NEON_REGISTRY_DATABASE_URL`/`INFRA_REGISTRY_SCHEMA`, `NEON_MONITORING_DATABASE_URL`/`INFRA_MONITORING_SCHEMA`, `NEON_LEASE_DATABASE_URL`) — safe for systemd's `EnvironmentFile` parser (no shell expansion needed; the code also loads them itself as a backstop). They are now **required** (no `-` prefix): a missing file fails the service at load time instead of failing obscurely at first connect |
+| `PATH` / subprocesses | Bare-name subprocesses: `ssh` (`/usr/bin/ssh`), `instabox` (`/usr/local/bin/instabox`), `tailscale` (`/usr/bin/tailscale`, unused while evidence is off). Systemd's compiled default PATH (`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin`) happens to resolve all three, including for `User=user` probes — but the unit pins an explicit `PATH` (adding `/sbin:/bin`) so behaviour never depends on manager defaults or an operator's login shell (`~/.kilo/bin`, cargo/bun dirs etc. are correctly absent) |
+| InstaBox auth | **Not present in a systemd environment by default.** The CLI here authenticates from the ambient `INSTABOX_API_KEY` env var (interactive/agent shells only); `~/.config/instabox` holds no credential, and a bare `User=user` systemd probe gets `whoami`/`ls` rc=3. With the key supplied via `EnvironmentFile` the same probe returns rc=0 for both `whoami` and `ls --json` (the exact call `--provider-state` makes; read-only listing, no VM contact). **Operator provisioning required before start:** mint a least-privilege key and store it as `secrets/instabox-monitor.env` (mode `0600`, gitignored under `secrets/`): `instabox keys create --name runner-a-monitor --scope machines:read --json` prints the secret once — save only `INSTABOX_API_KEY=<value>` into that file, never commit it. Alternative SSH-only operation: delete the `instabox-monitor.env` line **and** `--provider-state` together |
+| Duplicate starts / restart safety | Three independent guards: (1) systemd runs one main PID per unit — `Restart=` never overlaps instances, and a clean SIGTERM exit (the loop's handler releases leadership + flock, exit 0) is not restarted; (2) the in-process flock (`state/monitor.lock`) refuses any second manual loop on this host; (3) the `controller` leadership lease fail-closes writes without leadership. Crash-restart nuance: lease `acquire` only succeeds once the previous lease is released/expired, so after a SIGKILL the restarted process exits 2 (`lease_held`) and systemd retries every 30 s until the ≤300 s TTL lapses, then acquires the next generation — safe, just up to ~5 min of retries. `StartLimitBurst=12`/`600 s` is sized to outlast that window (12×30 s ≈ 360 s) while still stopping a true misconfiguration crash-loop; do not lower the burst below ~TTL/`RestartSec` |
+| Stop behaviour | `SIGTERM` → handler → clean finally (leadership release, store close, flock release); `TimeoutStopSec=90` bounds in-flight probes (connect timeout 15 s worst case) before SIGKILL, and `KillMode=control-group` takes any `ssh` children with the unit. After SIGKILL the flock is OS-released and leadership expires within its TTL |
+
+### Preflight — verify the exact execution environment before starting
+
+Run these on Runner A **before** `enable --now`. They start no monitor, open
+no SSH connection, and write nothing to Neon (`whoami`/`ls` are read-only
+provider calls whose output is discarded):
+
+```bash
+# 1) Exact systemd environment: user, HOME, PATH resolution, psycopg, file access
+sudo systemd-run --pipe --wait -p User=user -p Group=user \
+  -p WorkingDirectory=/data/home/infra-management \
+  -p Environment=HOME=/data/home \
+  -p Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  -p EnvironmentFile=/data/home/infra-management/secrets/instabox-monitor.env \
+  /bin/sh -c 'id; echo HOME=$HOME; echo PATH=$PATH; for c in python3 ssh instabox tailscale; do command -v $c; done; python3 -c "import psycopg; print(psycopg.__file__)"; test -r secrets/ssh/automation_ed25519 && echo ssh-key-readable; test -r secrets/ssh/known_hosts && echo known-hosts-readable; test -w state && echo state-writable'
+# expect: uid=1000(user) gid=1000(user) (no sudo/docker groups needed),
+# HOME=/data/home, all four binaries resolved, psycopg under /data/home/.local,
+# and the three readability lines
+
+# 2) InstaBox auth + provider read scope, same environment (exit codes only)
+sudo systemd-run --pipe --wait -p User=user -p Group=user \
+  -p WorkingDirectory=/data/home/infra-management \
+  -p Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  -p EnvironmentFile=/data/home/infra-management/secrets/instabox-monitor.env \
+  /bin/sh -c '/usr/local/bin/instabox whoami >/dev/null && /usr/local/bin/instabox ls --json >/dev/null && echo instabox-auth-ok'
+
+# 3) Unit syntax + installed-unit inspection (after copying the unit)
+sudo systemd-analyze verify /etc/systemd/system/infra-monitor.service
+systemctl show infra-monitor -p User,Group,ExecStart,Environment | sed 's/NEON_[A-Z_]*=[^ ]*/<redacted>/g'
+```
+
+### Operating the service (logs / stop / recovery)
+
+```bash
+sudo systemctl status infra-monitor                 # state + recent log lines
+journalctl -u infra-monitor -f                      # follow (Ctrl-C detaches only)
+journalctl -u infra-monitor --since today -p err    # errors only
+sudo systemctl stop infra-monitor                   # clean stop: SIGTERM -> leadership + lock released
+sudo systemctl start infra-monitor                  # manual start (no-op if already active)
+sudo systemctl restart infra-monitor                # stop+start; never a second concurrent loop
+sudo systemctl reset-failed infra-monitor           # after StartLimit trips, then investigate + start
+```
+
+Recovery notes: after a crash/SIGKILL, expect journal lines
+`leadership ... (lease_held)` retries for up to the 300 s TTL — that is the
+safe path, not a fault; do not start a manual `monitor run` in parallel
+(the flock refuses it while the unit's process lives, and leadership
+refuses while the lease is held). Confirm with
+`python3 scripts/infra.py leadership status` (expect the Runner A hostname
+once reacquired). If the unit sits in `failed (start-limit-hit)`, read the
+journal first, fix the cause, then `reset-failed` + `start`.
 
 ## 6. Operator enable procedure (Runner A)
 
@@ -252,9 +343,16 @@ python3 scripts/infra.py monitor status          # vm_lin DISABLED; others stale
 python3 scripts/infra.py monitor nodes
 python3 scripts/infra.py leadership status       # expect leader_active=false (no effective controller lease)
 python3 scripts/infra.py recovery jobs           # expect 0 jobs
-instabox ls --json >/dev/null && echo provider-cli-ok   # only needed because --provider-state is on
 ps aux | grep -E "infra.py monitor|fleet_monitor" | grep -v grep   # expect nothing
 ```
+
+Then the deployment preflight (§5, "Preflight — verify the exact execution
+environment"): provision `secrets/instabox-monitor.env` first (scoped
+`machines:read` key, mode `0600` — interactive shells authenticate via the
+ambient `INSTABOX_API_KEY`, systemd does not), and only proceed when the
+exact-environment probe and the `instabox-auth-ok` check pass. Note the
+6.0 `instabox ls` behaviour differs by shell: succeeding interactively
+proves nothing about the service environment.
 
 Migration 002: already applied live (verified §1.3). Re-verify any time via
 `infra_monitoring.schema_migrations`; do **not** re-apply blindly.
@@ -274,7 +372,8 @@ without waking anything.
 
 ### 6.2 Supervised start
 
-Install §5's unit, then:
+Install §5's unit, run the §5 preflight probes (exact-environment + auth +
+`systemd-analyze verify`) successfully, then:
 
 ```bash
 sudo systemctl daemon-reload
