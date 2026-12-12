@@ -146,3 +146,25 @@ python3 scripts/infra.py recovery jobs --node warm_brook   # expect still 0
 Timestamped outputs of: Step 0 baselines, each `monitor check` JSON (health, counters,
 `metrics.wake_*`), `monitor node warm_brook` after each attempt, final `--os --runtime`
 check, recovery-jobs listing (before/after), and the migration verify queries.
+
+## Test record — 2026-12-12 (executed after operator approval)
+
+- **06:00:52Z migration:** dry-run showed only `002_wake_states.sql` pending;
+  `make monitoring-migrate` applied it (checksum `d9635a48…` recorded); CHECK
+  constraints verified widened. No other live schema touched.
+- **06:01:01Z wake check 1** (`monitor check --node warm_brook --wake-max-attempts 3
+  --resume-timeout-seconds 45`): persisted obs 35 `AVAILABLE`/`ok` at 06:01:03Z —
+  the SSH attempt resumed the auto-paused VM and connected within the connect
+  window (~2 s). **Immediate-resume path**: no timeouts accrued, so no wake episode
+  opened (no `AUTO_PAUSED`/`WAKE_PENDING` rows, no `wake:*` lease created);
+  episode transitions remain covered by unit + disposable integration tests.
+- **06:02:16Z verification check** (`--os --runtime`): obs 36 `AVAILABLE`,
+  `runtime_state=ok`, Docker 29.8.2, RAM 464/7964 MB, root 34%, counters 0/0,
+  `displayHealth=AVAILABLE` (not stale).
+- **No recovery job:** `recovery jobs --node warm_brook` = 0 before and after.
+- **Scope intact:** latest rows for all other nodes unchanged since 2026-12-11
+  (`vm_lin` DISABLED untouched); no processes started; no `monitor run` used.
+- **Verdict:** live wake validation **PASS** for the resume-on-SSH-attempt path;
+  full `AUTO_PAUSED → WAKE_PENDING → RESUMING → AVAILABLE` episode sequence not
+  observed live (requires resume slower than the connect window across ≥3 probes;
+  not forced — would need another ≥35 min idle cycle and slower gateway resume).

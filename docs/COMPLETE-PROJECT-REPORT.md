@@ -34,7 +34,7 @@ operational (constraints, reproduction, file map).
 | `db/migrations/002_fix_updated_at.sql` | `649a9d1491fa` | updated_at trigger fix |
 | `db/migrations/003_desired_state.sql` | `ff8f27d026c4` | desired-vs-observed state |
 | `db/monitoring_migrations/001_monitoring_core.sql` | `2479f7195104` | `node_health_latest`, `health_observations`, `health_state_events` |
-| `db/monitoring_migrations/002_wake_states.sql` | `d9635a48320b` | Widens health/ssh CHECKs (+ wake states, +`provider_stopped` ssh_state); **file only, not applied live** (§15) |
+| `db/monitoring_migrations/002_wake_states.sql` | `d9635a48320b` | Widens health/ssh CHECKs (+ wake states, +`provider_stopped` ssh_state); **applied live 2026-12-12** (§15) |
 | `db/control_migrations/001_recovery_jobs.sql` | `21b6dea07bc1` | `infra_control.recovery_jobs` + active-job partial unique index |
 
 ### Neon schemas (live)
@@ -330,7 +330,7 @@ tailscale status --json | <filter HostName=instabox-warm-brook-3886>            
   resume path; monitor supervision/retention; exact live cooldown behaviour beyond code evidence.
 
 **Exact next action (operator):** review `bda7018..HEAD`, decide `vm_lin`, approve push.
-Then apply `002_wake_states.sql` before running any wake-enabled monitor loop.
+Then confirm migration `002_wake_states.sql` is applied before running any wake-enabled monitor loop (applied live 2026-12-12, §15).
 
 ## 15. Addendum 2026-12-12 — InstaBox auto-pause wake/recovery flow
 
@@ -387,9 +387,12 @@ Implemented and tested (no real VM contacted; disposable PG only; not pushed):
   counters); provider-known `paused` stays never-probed `SLEEPING` (lifecycle
   planner owns explicit wake); live behaviour not re-validated on a VM in this
   change (safety boundary) —   logic is covered by unit + disposable integration.
-- **Readiness (2026-12-12):** DB-only inspection done (no VM contact) — verdict
-  **READY conditional on operator applying migration 002** (live schema still
-  001-only; exact constraint changes verified by query); `warm_brook` eligible,
-  stale `AVAILABLE`, no leases/processes, 0 jobs baseline. Operator procedure:
-  `docs/wake-validation-runbook.md`. `monitor check` also gained
-  `--connect-timeout` for the validation (was run-only).
+- **Readiness + live validation (2026-12-12):** DB-only inspection first (verdict
+  READY conditional on migration approval; operator procedure in
+  `docs/wake-validation-runbook.md`), then executed with operator approval:
+  migration 002 applied live (06:00:52Z, constraints verified); wake check on the
+  auto-paused `warm_brook` resumed it on the first SSH attempt (obs 35
+  `AVAILABLE`, ~2 s), verification `--os --runtime` PASS (Docker 29.8.2) obs 36,
+  **0 recovery jobs**, no other node probed. Immediate-resume path observed live;
+  full episode sequence (`AUTO_PAUSED→WAKE_PENDING→RESUMING`) integration-tested
+  but not forced live. `monitor check` also gained `--connect-timeout` (was run-only).
