@@ -166,6 +166,7 @@ class ReadinessTests(unittest.TestCase):
             (latest(health="SUSPECT", ssh_state="auth_failed"), "ssh_auth_or_config_failure"),
             (latest(ssh_state="provider_stopped"), "provider_stopped"),
             (latest(seconds_ago=3600), "stale_evidence"),
+            (latest(ssh_state="skipped"), "tailscale_only_evidence"),
         ]
         for row, expected in cases:
             self.assertEqual(rot.readiness(row, now=NOW, stale_after_seconds=900),
@@ -335,6 +336,27 @@ class ExecuteTests(unittest.TestCase):
         self.assertGreater(store.state["next_handover_at"], NOW)
         # old leader (this ops identity) is fenced after takeover
         self.assertFalse(ops.heartbeat_current()["ok"])
+
+    def test_actual_holder_wins_takeover_is_persisted_as_current(self):
+        # Another host's standby wins the released lease: persisted current
+        # must be the actual holder, not the selected candidate.
+        other = node("cand2")
+        other["metadata"] = {"instabox_name": "host-c",
+                             "availability": {"idle_pause_possible": True}}
+        store = FakeStore(due_state())
+        ops = FakeOps(status_override={"leader_active": True, "holder": "host-c",
+                                       "generation": 2})
+        result = rot.execute_rotation(
+            store, nodes=[node("cand1"), other],
+            latest_by_id={"cand1": latest(), "cand2": latest()}, now=NOW,
+            config=rot.RotationConfig(pinned_candidate="cand1"),
+            current_controller_id="ctrl_a", leadership_ops=ops, dry_run=False,
+            rng=random.Random(2))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["candidate_id"], "cand1")
+        self.assertEqual(store.state["current_controller"], "cand2")
+        self.assertEqual(store.state["last_candidate"], "cand1")
+        self.assertEqual(store.history[-1]["detail"]["actual_controller"], "cand2")
 
     def test_not_ready_none_never_wakes_and_preserves_leader(self):
         store = FakeStore(due_state())

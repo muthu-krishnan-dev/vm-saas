@@ -208,6 +208,12 @@ def readiness(latest: dict | None, *, now: datetime, stale_after_seconds: int) -
         return False, "provider_stopped"
     if latest.get("ssh_state") in ("auth_failed", "config_error"):
         return False, "ssh_auth_or_config_failure"
+    if latest.get("ssh_state") == "skipped":
+        # Passive-evidence-only row (e.g. Tailscale in no-probe mode):
+        # control-plane presence can lag a guest freeze by a long time,
+        # so it cannot prove the candidate can take over. Rotation must
+        # wake-probe the candidate (one SSH) before any transfer.
+        return False, "tailscale_only_evidence"
     health = latest.get("health_state") or latest.get("healthState")
     if health in ("AVAILABLE", "BUSY"):
         return True, "ready"
@@ -634,12 +640,26 @@ def execute_rotation(store: RotationStore, *, nodes: list[dict], latest_by_id: d
                       wake_attempted=wake_attempted,
                       detail={"takeover": takeover, "restored": restored})
     gen_after = takeover.get("generation")
+    # With standby loops on every host, any standby can win the released
+    # lease — not necessarily the selected candidate. Persist the actual
+    # holder as current controller so the next tick's driver/current-node
+    # stay consistent; history records both selected and actual.
+    holder = takeover.get("holder")
+    actual_id = cand_id
+    for n in nodes:
+        md = n.get("metadata") or {}
+        if holder in (md.get("instabox_name"), md.get("instabox_id"),
+                      n.get("nodeId"), n.get("name"), n.get("hostName")):
+            actual_id = n.get("nodeId") or cand_id
+            break
     history = store.append_history(
         outcome="succeeded", from_controller=current_id, to_candidate=cand_id,
         generation_before=gen_before, generation_after=gen_after,
-        wake_attempted=wake_attempted, detail={"new_holder": takeover.get("holder")})
+        wake_attempted=wake_attempted,
+        detail={"new_holder": holder, "selected_candidate": cand_id,
+                "actual_controller": actual_id})
     saved = store.save_state({
-        "state": "ACTIVE", "current_controller": cand_id, "next_candidate": None,
+        "state": "ACTIVE", "current_controller": actual_id, "next_candidate": None,
         "next_handover_at": now + timedelta(seconds=random_interval(rng, config)),
         "leadership_generation": gen_after, "last_candidate": cand_id,
         "last_candidate_failed_at": None})

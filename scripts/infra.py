@@ -955,12 +955,13 @@ def cmd_monitor_run(args) -> int:
                     if getattr(args, "leadership_wait", False):
                         # Continuous-service standby: return to standby and
                         # wait for a future turn instead of exiting (or
-                        # reacquiring aggressively — the short initial
-                        # delay lets the incoming leader's standby, polling
-                        # every 5 s, win the released lease first).
+                        # reacquiring aggressively — the initial delay must
+                        # exceed the incoming candidate's startup poll
+                        # cadence (60 s) so its standby wins the released
+                        # lease first; transfer timeout covers the wait).
                         print(f"monitor: leadership lost ({hb.get('reason')}); "
                               "returning to standby", file=_sys.stderr)
-                        acquire_leadership("after leadership loss", initial_delay=6)
+                        acquire_leadership("after leadership loss", initial_delay=90)
                         print(f"monitor: leadership reacquired generation={leader.generation}",
                               file=_sys.stderr)
                     else:

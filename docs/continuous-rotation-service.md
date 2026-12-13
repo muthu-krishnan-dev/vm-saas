@@ -116,6 +116,34 @@ Secondary idle-pause is expected ~30 min after their last management
 SSH (passive Tailscale peer state is the check — do not SSH them to
 verify, that resets the very timer being observed).
 
+### Tick proofs and race fixes (15:47Z and 16:14Z)
+
+- **Tick 1 FAILED (history id 7, 15:53:35Z):** at the 15:47:23Z deadline
+  the leader driver woke nothing (`wake_attempted=false`) because the
+  selected candidate (brave) had a fresh Tailscale-classified
+  `AVAILABLE` row — but Tailscale `Online` lags freezes, and brave was
+  in fact paused, so it could not acquire; the ex-leader's loop meanwhile
+  reacquired gen 16 after only 6 s, the 300 s takeover wait timed out,
+  and the abort rescheduled (next 17:57:24Z at that point). Two fixes:
+  (1) `rotation.readiness` now returns `tailscale_only_evidence` for
+  `ssh_state=skipped` rows — shift change always wake-probes the
+  candidate via one SSH; (2) ex-leader reacquire initial delay 6 s → 90 s
+  (exceeds the 60 s startup poll cadence).
+- **Polls do not block pause (measured):** sleepy_crane monotonic
+  `/proc/uptime` advanced 1868 s vs 2125 s wall over 15:26:43→16:02:08Z
+  with no SSH contact — it froze ~15:58Z, ~30 min after its last SSH,
+  despite 30–60 s DB polls. Secondaries do go idle in this model.
+- **Tick 2 SUCCEEDED (history id 8, 16:14:42Z):** deadline test-forced
+  +120 s; selected quick_forest was wake-probed (`wake_attempted=true`),
+  but brave's standby won the released lease race (gen 18). Execute now
+  persists the **actual** takeover holder as `current_controller`
+  (history detail records `selected_candidate` + `actual_controller`),
+  and persisted state was aligned to brave_galaxy/gen 18 with next
+  deadline 18:32:11Z. Runner A's keeper stopped its agent on loss;
+  brave's keeper started its agent on acquire; Runner A's monitor
+  returned to standby. Exactly one leader throughout; the selected-but-
+  not-acquired candidate (quick) simply stays standby for a later shift.
+
 ## Status commands
 
 ```bash
