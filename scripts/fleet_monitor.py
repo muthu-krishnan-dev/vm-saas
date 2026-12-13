@@ -215,6 +215,25 @@ def classify(node: dict, probe: ProbeResult | None, *, provider_state: str | Non
         return Classification(health, "not_applicable", False, None, "local controller node; no SSH probe")
 
     if probe is None:
+        # No-probe (passive) mode: classify purely from independent guest
+        # evidence (e.g. passive Tailscale). This is the primary-only
+        # service model: secondaries are never SSH-probed (probing would
+        # reset their idle timers and keep them awake), so availability
+        # comes from control-plane presence only. Evidence lag is
+        # documented on fetch_tailscale_evidence (Online can lag a freeze).
+        evidence = str(guest_evidence or "").strip().lower() or None
+        if evidence == "alive":
+            health = "BUSY" if lifecycle == "BUSY" else "AVAILABLE"
+            return Classification(health, "skipped", False, None,
+                                  "guest alive via passive Tailscale evidence; no SSH probe")
+        if evidence == "offline":
+            if _idle_pause_possible(node):
+                return Classification("SLEEPING", "skipped", False, "tailscale_offline",
+                                      "guest offline via passive Tailscale evidence and idle-pause "
+                                      "is possible; treated as sleeping (paused), not failure")
+            return Classification("UNAVAILABLE", "skipped", False, "tailscale_offline",
+                                  "guest offline via passive Tailscale evidence and idle-pause "
+                                  "is not possible; unavailable")
         return Classification("UNKNOWN", "unknown", True, None, "probe due; provider state unknown")
 
     if probe.category == "ok":
@@ -638,8 +657,11 @@ def evaluate_node(node: dict, prober, *, provider_state: str | None, prev: dict 
     first acquire the per-node wake lease; refusal returns a blocked row
     preserving previous health/counters without probing.
     """
+    # In probe mode the pre-classification must keep probe_allowed=True so
+    # the probe (and its evidence-capped classification) still runs; the
+    # Tailscale-only branch in classify() applies to no-probe mode only.
     pre = classify(node, None, provider_state=provider_state, consecutive_timeouts=0, config=config,
-                   guest_evidence=guest_evidence)
+                   guest_evidence=None if allow_probe else guest_evidence)
     probe: ProbeResult | None = None
     metrics: dict = {}
     if guest_evidence:

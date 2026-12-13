@@ -89,6 +89,7 @@ def run_execute(args, state: dict) -> None:
     cmd = [sys.executable, str(ROOT / "scripts" / "infra.py"),
            "rotation", "run", "--execute",
            "--wake-policy", args.wake_policy,
+           "--transfer-timeout-seconds", str(args.transfer_timeout_seconds),
            "--current-node", str(state.get("current_controller") or "")]
     print(f"rotation-driver: due and leader is this host; executing: {' '.join(cmd[2:])}",
           flush=True)
@@ -109,11 +110,14 @@ def run_execute(args, state: dict) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--poll-seconds", type=int, default=30)
+    parser.add_argument("--poll-seconds", type=int, default=60,
+                        help="State poll interval seconds (secondary guests stay near-idle)")
     parser.add_argument("--control-schema", default=rotation_mod.DEFAULT_SCHEMA)
     parser.add_argument("--control-db-url-env", default=rotation_mod.CONTROL_DB_URL_ENV)
     parser.add_argument("--wake-policy", choices=["NONE", "NEXT_CANDIDATE", "MANUAL"],
                         default="NEXT_CANDIDATE")
+    parser.add_argument("--transfer-timeout-seconds", type=int, default=300,
+                        help="Rotation takeover wait; must exceed standby poll cadence")
     parser.add_argument("--execute-timeout", type=int, default=600)
     args = parser.parse_args(argv)
     if args.poll_seconds < 1:

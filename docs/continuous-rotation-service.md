@@ -6,30 +6,61 @@ one eligible remote VM) and automatic leader rotation every 2–3 hours,
 running until manually stopped. Implemented and started live 2026-12-13;
 the first unattended rotation tick was proven the same day (below).
 
+> **Redesign same day (primary-only model):** the first version had the
+> leader SSH-probe every VM every ~2 min. Probes reset InstaBox idle
+> timers, so all VMs stayed awake together and would all hit the ~8 h
+> session maximum simultaneously — after which every VM sits in cooldown
+> and nobody is awake to wake anyone. The service was therefore restarted
+> in the model below: **one primary awake at a time** in 2–3 h shifts
+> (well under any 8 h session cap), all other VMs left to auto-pause,
+> fleet status assessed **passively via Tailscale only** (no SSH probes,
+> no wake episodes), the single deliberate wake happening at shift change
+> via the existing rotation wake, and the primary running a bounded
+> activity keeper so it does not idle-pause mid-shift.
+
 ## Architecture (existing mechanisms only)
 
-Per host, two detached processes (`setsid nohup`, started by the operator):
+Per host, three detached processes (`setsid nohup`, started by the operator):
 
-| Host | Monitor loop | Rotation driver |
-|---|---|---|
-| Runner A `worker_mgmt` (`instabox-linux-workspace`) | `infra.py monitor run --active-controller --leadership --leadership-wait` | `rotation_driver.py` |
-| `brave_galaxy`, `quick_forest`, `sleepy_crane`, `warm_brook` | same, from `~/fleetmon/` | same, from `~/fleetmon/` |
+| Host | Monitor loop | Rotation driver | Activity keeper |
+|---|---|---|---|
+| Runner A `worker_mgmt` (`instabox-linux-workspace`) | `infra.py monitor run --active-controller --leadership --leadership-wait --no-probe --tailscale-evidence --no-wake` | `rotation_driver.py` | `activity_keeper.py` |
+| `brave_galaxy`, `quick_forest`, `sleepy_crane`, `warm_brook` | same, from `~/fleetmon/` | same, from `~/fleetmon/` | same, from `~/fleetmon/` |
 
-- **Monitor loop (standby-capable):** with `--leadership-wait` the loop
-  polls the existing controller-lease acquire every 5 s and does **no**
-  monitoring work until it holds leadership. As leader it runs the
-  normal fleet loop (all target nodes, wake episodes enabled by default
-  policy `episode`). On leadership loss (heartbeat fenced out) it
-  returns to standby instead of exiting — with a 6 s initial delay so
-  the incoming leader's standby wins the released lease first. Without
-  `--leadership-wait` behaviour is unchanged (fail-closed exit).
-- **Rotation driver** (`scripts/rotation_driver.py`, new): every 30 s it
+- **Monitor loop (standby-capable, passive):** with `--leadership-wait`
+  the loop polls the existing controller-lease acquire and does **no**
+  monitoring work until it holds leadership. Startup standby polls every
+  60 s (near-idle guests must stay near-idle; frequent DB polls are
+  network activity that could reset idle timers); after an actual
+  leadership loss it polls every 10 s (that guest just led and is awake).
+  As leader it runs **classify-only** (`--no-probe`): no SSH probes to any
+  VM, no OS/runtime collection, classification from passive Tailscale
+  evidence (`--tailscale-evidence`: `tailscale status --json` read on the
+  leader host, sends no traffic to guests) — alive → `AVAILABLE`,
+  offline+idle-pause-possible → `SLEEPING` (paused, not failure),
+  `ssh_state=skipped`. Wake episodes are disabled in the loop
+  (`--no-wake`); the only wake in the system is the rotation wake at
+  shift change. On leadership loss it returns to standby instead of
+  exiting — with a 6 s initial delay so the incoming leader's standby
+  wins the released lease first. Without `--leadership-wait` behaviour
+  is unchanged (fail-closed exit).
+- **Activity keeper** (`scripts/activity_keeper.py`, new): polls the
+  lease holder every 30 s; **only on the leader host** it runs the repo's
+  bounded activity agent (10% of one core, 256 MiB held, 170 min per
+  start, hard caps 25%/512/180), stopping it within one poll of losing
+  leadership. This plus the loop's constant heartbeat/DB traffic is what
+  keeps the primary from idle-pausing mid-shift. (Phase B showed a much
+  lighter 2%/64 MiB load alone did *not* prevent auto-pause, so this is
+  empirical — see Limitations.)
+- **Rotation driver** (`scripts/rotation_driver.py`): every 60 s it
   reads the persisted `rotation_state` + lease holder. Only the driver
   on the host that **currently holds leadership**, and only when the
   persisted deadline has passed, executes one step via the existing CLI
-  (`rotation run --execute --wake-policy NEXT_CANDIDATE`), which does
-  least-used/no-repeat candidate selection, at most one wake, fenced
-  handover, history append, and persists the next 2–3 h deadline.
+  (`rotation run --execute --wake-policy NEXT_CANDIDATE
+  --transfer-timeout-seconds 300`), which does least-used/no-repeat
+  candidate selection, at most one wake (the incoming primary, woken by
+  one SSH trigger from the outgoing leader), fenced handover, history
+  append, and persists the next 2–3 h deadline.
   Drivers on non-leader hosts only poll DB state. Single-instance flock
   per host; SIGTERM exits cleanly.
 - **Candidate pool:** the four eligible remote VMs rotate among
@@ -38,11 +69,17 @@ Per host, two detached processes (`setsid nohup`, started by the operator):
   rotation cycles brave/quick/sleepy/warm). Runner A remains a standby:
   it re-acquires leadership automatically if every remote lease lapses
   (e.g. all guests auto-paused past lease TTL).
-- **Auto-pause interplay (existing behaviour):** a paused guest freezes
-  its standby/driver processes with the VM; the current leader's probes
-  and the rotation wake (`NEXT_CANDIDATE`, one bounded wake) resume the
-  selected candidate before transfer, and the leader's wake episodes
-  resume paused targets during monitoring.
+- **Auto-pause interplay:** secondaries are never probed or woken by the
+  leader, so they idle-pause ~30 min after their last real activity and
+  their processes freeze with the guest (their slow polls simply stop
+  mattering while frozen; on resume they continue). At shift change the
+  rotation wake resumes exactly the incoming primary before transfer;
+  its standby then acquires within the 300 s transfer window. If a
+  primary nevertheless pauses mid-shift, its lease expires after 300 s
+  and the Runner A anchor standby (workspace host, observed awake for
+  days unlike the guest VMs) acquires and its driver rotates onward at
+  the already-passed deadline — self-healing, at the cost of Runner A
+  briefly leading.
 
 ## First live tick (proof it runs unattended)
 
@@ -63,6 +100,22 @@ Phase D precedent); the tick itself was fully automatic:
   all latest rows fresh, recovery jobs 0 (recovery execution is never
   invoked by monitor or driver).
 
+## Primary-only restart (same day, ~14:27–14:51Z)
+
+The SSH-probing service was stopped on all hosts (lease released cleanly)
+and restarted in the primary-only model above (classifier Tailscale-only
+branch; `ssh_state=skipped` is the constraint-safe no-probe marker).
+Restart churn burned generations 10–14 (standbys correctly failover-
+acquired during gaps); the final leader is **Runner A gen 15** with
+persisted state aligned (`current_controller=worker_mgmt`, generation 15,
+deadline preserved 15:47:23Z). Verified after restart: warm/brave/quick/
+sleepy standbys waiting, activity agent running **only** on Runner A,
+leader cycles persist Tailscale-classified rows (`guest_evidence=alive`,
+`ssh_state=skipped`) with zero SSH probes and zero wake episodes.
+Secondary idle-pause is expected ~30 min after their last management
+SSH (passive Tailscale peer state is the check — do not SSH them to
+verify, that resets the very timer being observed).
+
 ## Status commands
 
 ```bash
@@ -71,32 +124,40 @@ python3 scripts/infra.py leadership status
 python3 scripts/infra.py rotation status
 
 # Runner A process/log tails:
-tail -f state/monitor-24x7.log state/rotation-driver.log
-pgrep -a -f "infra.py monitor run|rotation_driver"
+tail -f state/monitor-24x7.log state/rotation-driver.log state/activity-keeper.log
+pgrep -a -f "infra.py monitor run|rotation_driver|activity_keeper"
 
-# Candidate <node> (SSH as its ibssh user): processes + log tails:
+# Candidate <node> (SSH as its ibssh user — note: this wakes/resets that
+# guest's idle timer; prefer passive Tailscale checks from Runner A):
 pgrep -a python3
-tail -f ~/fleetmon/logs/monitor.log ~/fleetmon/logs/rotation-driver.log
+tail -f ~/fleetmon/logs/monitor.log ~/fleetmon/logs/rotation-driver.log ~/fleetmon/logs/activity-keeper.log
+
+# Passive fleet view without touching guests (from Runner A):
+tailscale status
 ```
 
 ## Stop commands (manual stop, service-wide)
 
-Drivers first (so no new rotation can start), then monitors. A rotation
-step already executing in a driver child CLI finishes on its own
-(≤ transfer timeout); stop monitors afterwards.
+Drivers first (so no new rotation can start), then keepers (stops any
+activity agent), then monitors. A rotation step already executing in a
+driver child CLI finishes on its own (≤ transfer timeout); stop monitors
+afterwards.
 
 ```bash
 # Runner A:
 kill $(cat state/rotation-driver.pid)
+kill $(cat state/activity-keeper.pid)
 kill $(cat state/monitor-24x7.pid)
 
 # Each candidate (SSH): kill $(cat ~/fleetmon/logs/rotation-driver.pid)
+#                      kill $(cat ~/fleetmon/logs/activity-keeper.pid)
 #                      kill $(cat ~/fleetmon/logs/monitor.pid)
 ```
 
 Stopping the current leader's monitor releases its lease cleanly; the
-next standby acquires within ~5 s — so to stop the *service*, stop
-drivers/monitors on **all five** hosts. Restart = re-run the start
+next standby acquires within its poll interval (≤60 s startup / ≤10 s
+after leading) — so to stop the *service*, stop
+drivers/keepers/monitors on **all five** hosts. Restart = re-run the start
 commands in Architecture (source the three env files first; candidate
 start commands `cd ~/fleetmon`).
 
@@ -105,14 +166,16 @@ start commands `cd ~/fleetmon`).
 `~/fleetmon/` = `scripts/` (current repo scripts), `secrets/` (three
 Neon env files + SSH key/`known_hosts`, mode 0600), `inventory/`,
 `state/` (flock files), `logs/` (`monitor.log`, `rotation-driver.log`,
-pid files). User-site `psycopg` + `pyyaml` installed. Runner A runs from
-the repo checkout; logs/PIDs under `state/` (gitignored).
+`activity-keeper.log`, pid files). User-site `psycopg` + `pyyaml`
+installed; Tailscale present on all guests and used passively by the
+leader. Runner A runs from the repo checkout; logs/PIDs under `state/`
+(gitignored).
 
 ## Limitations
 
 - **No service manager:** processes are detached `nohup` jobs, not
   systemd units. A host reboot (or guest auto-pause frozen past lease
-  TTL, after which a standby takes over) stops that host's pair until
+  TTL, after which a standby takes over) stops that host's trio until
   restarted with the commands above. No auto-restart supervision.
 - **Runner A is the tilting point:** if the workspace host itself goes
   down/pauses for >300 s, a remote standby takes over (good), but
@@ -120,9 +183,32 @@ the repo checkout; logs/PIDs under `state/` (gitignored).
 - **Rotation interval** is the persisted randomised 2–3 h schedule;
   selection is least-used/no-immediate-repeat over the four candidates.
   History row ids 1–6 predate/scope this service (Phases D/E + first tick).
-- **Wake behaviour is the monitor's default** (`episode`): the leader
-  may wake auto-paused fleet VMs while assessing them, and rotation
-  wakes at most one candidate per handover under the global mutex.
+- **Wake behaviour:** the loop never wakes anyone (`--no-wake`); the
+  only wake is rotation's single bounded candidate wake at shift change.
+  A provider-stopped VM is classified from evidence like any other and
+  is never SSH-probed in this model (so `provider_stopped` SSH-gateway
+  detection is not exercised — Tailscale-offline + idle-pause-possible
+  reads `SLEEPING`).
+- **Primary idle-pause prevention is empirical:** 10%/256 MiB activity
+  plus constant DB/network traffic *should* keep the primary awake, but
+  Phase B proved light internal activity alone does not reset InstaBox's
+  idle timer. If a primary pauses mid-shift anyway, failover relies on
+  the Runner A anchor standby (workspace host) acquiring after lease
+  expiry and rotating onward; a paused primary's own processes resume
+  frozen and rejoin as standby when rotation wakes it for a later shift.
+- **Tailscale evidence lag:** control-plane `Online` can lag a guest
+  freeze (Phase B observed `Online=True` persisting through a freeze
+  with `LastSeen` static), so secondary `SLEEPING` classification may
+  trail the real pause by some minutes. Availability here means
+  "guest present on the tailnet", not SSH/Docker health (not collected
+  in no-probe mode).
+- **8 h session assumption:** shifts are 2–3 h and paused guests are
+  assumed not to burn session/cooldown time while suspended; if the
+  provider instead counts wall-clock since creation, a VM could still
+  hit its cap while paused — in that case it would fail its rotation
+  wake and the ex-leader's driver abort path reschedules/keeps the
+  current leader, which the operator would need to resolve by creating
+  a fresh replacement VM (out of scope here).
 - Recovery *execution* remains disabled everywhere (separate,
   simulation-only CLI; never invoked by this service). Recovery jobs
   remained 0 at first-tick verification.

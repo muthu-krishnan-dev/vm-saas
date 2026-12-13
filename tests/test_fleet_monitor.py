@@ -444,6 +444,39 @@ class EvidenceGatedTests(unittest.TestCase):
         self.assertEqual(row["consecutive_timeouts"], 0)
         self.assertEqual(row["metrics"].get("guest_evidence"), "alive")
 
+    def test_tailscale_only_classification_without_probe(self):
+        # Primary-only service model: no SSH probe, passive evidence only.
+        cls = fm.classify(node(), None, provider_state=None, consecutive_timeouts=0,
+                          config=CFG, guest_evidence="alive")
+        self.assertEqual(cls.health, "AVAILABLE")
+        self.assertEqual(cls.ssh_state, "skipped")  # constraint-safe no-probe marker
+        self.assertFalse(cls.probe_allowed)
+        cls_off = fm.classify(node(), None, provider_state=None, consecutive_timeouts=0,
+                              config=CFG, guest_evidence="offline")
+        self.assertEqual(cls_off.health, "SLEEPING")  # idle-pause possible: paused, not failure
+        cls_unavail = fm.classify(node(idle=False), None, provider_state=None,
+                                  consecutive_timeouts=0, config=CFG, guest_evidence="offline")
+        self.assertEqual(cls_unavail.health, "UNAVAILABLE")
+        cls_none = fm.classify(node(), None, provider_state=None, consecutive_timeouts=0,
+                               config=CFG)
+        self.assertEqual(cls_none.health, "UNKNOWN")
+
+    def test_evaluate_node_no_probe_uses_tailscale_evidence(self):
+        class BoomProber:
+            def probe(self):
+                raise AssertionError("must not probe in no-probe mode")
+
+        row = fm.evaluate_node(node(), BoomProber(), provider_state=None, prev=None,
+                               config=CFG, source="test", now=NOW, allow_probe=False,
+                               guest_evidence="alive")
+        self.assertEqual(row["health_state"], "AVAILABLE")
+        self.assertEqual(row["ssh_state"], "skipped")
+        self.assertEqual(row["metrics"].get("guest_evidence"), "alive")
+        row_off = fm.evaluate_node(node(), BoomProber(), provider_state=None, prev=None,
+                                   config=CFG, source="test", now=NOW, allow_probe=False,
+                                   guest_evidence="offline")
+        self.assertEqual(row_off["health_state"], "SLEEPING")
+
     def test_repeated_failed_without_evidence_never_unavailable(self):
         cls = fm.classify(node(idle=False), fm.ProbeResult("failed", "machine unreachable"),
                           provider_state=None, consecutive_timeouts=0, config=CFG,

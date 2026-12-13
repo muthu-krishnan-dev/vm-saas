@@ -13,6 +13,7 @@ python3 tests/test_recovery.py
 python3 tests/test_recovery_executor.py
 python3 tests/test_leadership.py
 python3 tests/test_activity_agent.py
+python3 tests/test_activity_keeper.py
 python3 tests/test_rotation.py
 python3 tests/test_rotation_driver.py
 if [ "${INFRA_REGISTRY_INTEGRATION_TEST:-}" = "1" ]; then

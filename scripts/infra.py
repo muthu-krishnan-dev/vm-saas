@@ -839,8 +839,14 @@ def cmd_monitor_run(args) -> int:
                 return acquired
             print(f"monitor: standby ({context}) waiting for controller leadership "
                   f"(reason={acquired.get('reason')})", file=_sys.stderr)
+            # Startup standby polls slowly (60 s): the guest is meant to
+            # idle-pause while waiting, and frequent DB polls are network
+            # activity that could reset its idle timer. After an actual
+            # leadership loss this guest is awake and just led, so poll
+            # faster (10 s) to take a future turn promptly.
+            poll_s = 60 if context == "startup" else 10
             while not acquired.get("ok"):
-                _time.sleep(5)
+                _time.sleep(poll_s)
                 acquired = leader.acquire()
             return acquired
 
