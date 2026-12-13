@@ -1715,6 +1715,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--schema", default=registry.DEFAULT_SCHEMA)
         p.add_argument("--db-url-env", default=registry.DEFAULT_DB_URL_ENV)
         p.add_argument("--monitor-schema", default=monitor.DEFAULT_SCHEMA)
+        p.add_argument("--monitor-db-url-env", default=monitor.DEFAULT_DB_URL_ENV)
         p.add_argument("--control-schema", default=rotation_mod.DEFAULT_SCHEMA)
         p.add_argument("--control-db-url-env", default=rotation_mod.CONTROL_DB_URL_ENV)
         p.add_argument("--min-interval-seconds", type=int, default=7200)

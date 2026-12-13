@@ -200,14 +200,19 @@ persistence, failure preserves leader, wake-mutex exclusivity, DB-down
 safety). Run gated with `INFRA_ROTATION_INTEGRATION_TEST=1` +
 `INFRA_ROTATION_TEST_DATABASE_URL` (localhost only).
 
-## 7. Phase D — multi-VM live rotation (NOT executed; separate approval)
+## 7. Phase D — multi-VM live rotation (EXECUTED 2026-12-13; record in `docs/rotation-live-trial-2026-12-13.md`)
 
-Requires its own explicit operator approval listing every node allowed.
-Constraints when approved: one candidate at a time (the code enforces it),
-never `vm_lin`, no power-off/reboot/disruption, migration 002 applied by
-the operator first, dry-run plans reviewed before any `--execute`, and
-handovers observed in `rotation history` + journal. Until then this phase
-is a procedure, not a result.
+Executed on explicit operator approval naming `brave_galaxy`, `quick_forest`,
+`sleepy_crane`, `warm_brook`: migration 002 applied live, two seeded
+handovers succeeded (`worker_mgmt → sleepy_crane` gen 1→2,
+`sleepy_crane → quick_forest` gen 2→3, wake attempted under `NEXT_CANDIDATE`
+each time), and Runner A leadership was then restored manually (gen 4,
+`next_handover_at` preserved). Constraints honoured: one candidate at a
+time, never `vm_lin`, no power-off/reboot/disruption, dry-run plans reviewed
+before any `--execute`. Validated at lease level only — candidate side was a
+temporary acquirer (existing leadership module), not a full monitor loop,
+and both candidates were already awake; see the trial record's Limitations.
+The procedure below remains the template for any future live run.
 
 ## 8. Limitations
 

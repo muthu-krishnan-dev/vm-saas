@@ -502,6 +502,17 @@ class ExecuteTests(unittest.TestCase):
         self.assertNotIn("recovery_policy", source)
 
 
+class CliParserTests(unittest.TestCase):
+    def test_rotation_parsers_carry_all_connection_args(self):
+        parser = infra_cli.build_parser()
+        for argv in (["rotation", "status"], ["rotation", "plan"], ["rotation", "run"],
+                     ["rotation", "history"], ["rotation", "candidate"]):
+            args = parser.parse_args(argv)
+            for attr in ("schema", "db_url_env", "monitor_schema", "monitor_db_url_env",
+                         "control_schema", "control_db_url_env"):
+                self.assertTrue(hasattr(args, attr), (argv, attr))
+
+
 class WakePolicyTests(unittest.TestCase):
     def test_resolve_matrix(self):
         self.assertTrue(fm.resolve_wake_enabled("episode"))
