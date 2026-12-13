@@ -112,6 +112,29 @@ class SelectionTests(unittest.TestCase):
         self.assertIsNone(chosen)
         self.assertIn("runner_b_forbidden", excluded["vm_lin"])
 
+    def test_pinned_candidate_overrides_counts_and_repeat(self):
+        cfg = rot.RotationConfig(pinned_candidate="sleepy")
+        nodes = [node("brave"), node("sleepy"), node("warm")]
+        chosen, _ = rot.select_candidate(
+            nodes, cfg, current_controller_id="ctrl", now=NOW,
+            last_candidate="sleepy", history_counts={"brave": 0, "sleepy": 3, "warm": 0},
+            rng=random.Random(1))
+        self.assertEqual(chosen["nodeId"], "sleepy")
+
+    def test_pinned_ineligible_fails_closed_no_fallback(self):
+        cfg = rot.RotationConfig(pinned_candidate="vm_lin")
+        nodes = [node("vm_lin"), node("brave")]
+        chosen, excluded = rot.select_candidate(
+            nodes, cfg, current_controller_id="ctrl", now=NOW, rng=random.Random(1))
+        self.assertIsNone(chosen)
+        self.assertIn("runner_b_forbidden", excluded["vm_lin"])
+        cfg_current = rot.RotationConfig(pinned_candidate="ctrl")
+        chosen2, excluded2 = rot.select_candidate(
+            [node("vm_lin"), node("brave"), node("ctrl")], cfg_current,
+            current_controller_id="ctrl", now=NOW, rng=random.Random(1))
+        self.assertIsNone(chosen2)
+        self.assertIn("current_controller", excluded2["ctrl"])
+
 
 class ScheduleTests(unittest.TestCase):
     def test_random_interval_bounds(self):
@@ -511,6 +534,17 @@ class CliParserTests(unittest.TestCase):
             for attr in ("schema", "db_url_env", "monitor_schema", "monitor_db_url_env",
                          "control_schema", "control_db_url_env"):
                 self.assertTrue(hasattr(args, attr), (argv, attr))
+
+    def test_rotation_pin_and_monitor_standby_args(self):
+        parser = infra_cli.build_parser()
+        args = parser.parse_args(["rotation", "run", "--candidate", "sleepy_crane"])
+        self.assertEqual(args.pinned_candidate, "sleepy_crane")
+        cfg = infra_cli._rotation_config(args)
+        self.assertEqual(cfg.pinned_candidate, "sleepy_crane")
+        margs = parser.parse_args(
+            ["monitor", "run", "--leadership", "--leadership-wait", "--node", "sleepy_crane"])
+        self.assertTrue(margs.leadership_wait)
+        self.assertEqual(margs.node, "sleepy_crane")
 
 
 class WakePolicyTests(unittest.TestCase):

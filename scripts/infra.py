@@ -590,7 +590,8 @@ def _rotation_config(args) -> rotation_mod.RotationConfig:
         max_interval_seconds=args.max_interval_seconds,
         wake_policy=(args.wake_policy or "NONE").upper(),
         required_capability=args.required_capability or "ANSIBLE_RUNNER",
-        transfer_timeout_seconds=args.transfer_timeout_seconds)
+        transfer_timeout_seconds=args.transfer_timeout_seconds,
+        pinned_candidate=getattr(args, "pinned_candidate", None))
 
 
 def _rotation_inputs(args):
@@ -798,7 +799,22 @@ def cmd_monitor_run(args) -> int:
     rng = _random.Random()
     lock_fd = monitor.acquire_single_instance_lock()
     monitor.install_sigterm_handler()
+    if getattr(args, "leadership_wait", False) and not getattr(args, "leadership", False):
+        print("monitor: ERROR --leadership-wait requires --leadership", file=_sys.stderr)
+        monitor.release_single_instance_lock(lock_fd)
+        return 2
     store = _monitor_store(args)
+    if getattr(args, "node", None):
+        with connect(args) as rconn:
+            known_nodes = registry.list_nodes(rconn, args.schema, include_deleted=False)
+        if not [n for n in known_nodes
+                if n.get("nodeId") == args.node or n.get("name") == args.node]:
+            print(f"monitor: ERROR --node {args.node} not found in registry; refusing to run",
+                  file=_sys.stderr)
+            store.conn.close()
+            monitor.release_single_instance_lock(lock_fd)
+            return 2
+        print(f"monitor: restricted to node={args.node}", file=_sys.stderr)
     leader = None
     if getattr(args, "leadership", False):
         # Fail closed: without controller leadership this process must not
@@ -810,6 +826,21 @@ def cmd_monitor_run(args) -> int:
             ttl_seconds=args.leadership_ttl,
             db_url_env=args.leadership_db_url_env)
         acquired = leader.acquire()
+        if not acquired.get("ok") and getattr(args, "leadership_wait", False):
+            # Standby: poll the existing lease acquire until held. No
+            # monitoring cycle runs before this loop succeeds.
+            print(f"monitor: standby waiting for controller leadership "
+                  f"(reason={acquired.get('reason')})", file=_sys.stderr)
+            try:
+                while not acquired.get("ok"):
+                    _time.sleep(5)
+                    acquired = leader.acquire()
+            except KeyboardInterrupt:
+                print("monitor: standby stopped before acquiring leadership; exiting cleanly",
+                      file=_sys.stderr)
+                store.conn.close()
+                monitor.release_single_instance_lock(lock_fd)
+                return 0
         if not acquired.get("ok"):
             print(f"monitor: ERROR could not acquire controller leadership "
                   f"({acquired.get('reason')}); refusing to run (fail closed)",
@@ -832,6 +863,9 @@ def cmd_monitor_run(args) -> int:
         with connect(args) as rconn:
             nodes = monitor.target_nodes(
                 registry.list_nodes(rconn, args.schema, include_deleted=False))
+        if getattr(args, "node", None):
+            nodes = [n for n in nodes
+                     if n.get("nodeId") == args.node or n.get("name") == args.node]
         due_nodes = [n for n in nodes if due.get(n["nodeId"], now) <= now]
         if not due_nodes:
             return
@@ -1615,6 +1649,13 @@ def build_parser() -> argparse.ArgumentParser:
                             "heartbeat-fenced, fail-closed if leadership is lost")
     m_run.add_argument("--leadership-ttl", type=int, default=leadership.DEFAULT_TTL_SECONDS,
                        help="Leadership lease TTL seconds (default 300)")
+    m_run.add_argument("--leadership-wait", action="store_true",
+                       help="Standby mode: with --leadership, wait (poll acquire) until controller "
+                            "leadership is held, then start the monitoring loop; no monitoring "
+                            "work is done before acquisition")
+    m_run.add_argument("--node",
+                       help="Restrict the loop to this single node (experiment scope guard); "
+                            "default monitors all target nodes")
     m_run.add_argument("--leadership-db-url-env", default=leadership.DEFAULT_DB_URL_ENV,
                        help="Env var holding the control DB URL for the leadership lease")
     m_run.add_argument("--runner-id", help="Leadership identity (default: hostname)")
@@ -1727,6 +1768,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--transfer-timeout-seconds", type=int, default=120)
         p.add_argument("--schedule-seed", type=int, help="Seed for schedule drawing (only matters when creating the schedule)")
         p.add_argument("--current-node", help="Node ID of the current controller (default: persisted state, else local node)")
+        p.add_argument("--candidate", dest="pinned_candidate",
+                       help="Pin the rotation candidate to this node ID (must be eligible; "
+                            "no fallback to any other candidate)")
 
     rot = sub.add_parser("rotation", help="Controller rotation experiment (dry-run default; one candidate max)")
     rot_sub = rot.add_subparsers(dest="rotation_command", required=True)

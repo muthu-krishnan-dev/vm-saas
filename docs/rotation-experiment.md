@@ -227,3 +227,16 @@ The procedure below remains the template for any future live run.
 - No retention job for rotation history (append-only, tiny rows), no loop
   integration of the scheduler (CLI/operator-driven for the experiment),
   and no GCP deployment. Nothing here is an availability guarantee.
+
+## 9. Phase E-Live — real monitor standby handover (EXECUTED 2026-12-13)
+
+Record: `docs/phase-e-live-monitoring-handover-2026-12-13.md`. The §8
+limitation above ("candidate takeover needs a controller process actually
+running on the candidate") was exercised live: the real `monitor run`
+loop started on `sleepy_crane` with the new `--leadership-wait` standby
+mode (polls the existing acquire; no work before held) and `--node`
+single-node guard, took over via one pinned (`--candidate`, fail-closed)
+rotation handover gen 5→6, wrote fresh `scheduler` observations with a
+rolling heartbeat, then was SIGTERM-stopped (clean release) and Runner A
+restored at gen 7. Loop ran `--no-wake` on one node for ~4 minutes —
+fleet-wide behaviour under a remote leader remains simulation-covered.

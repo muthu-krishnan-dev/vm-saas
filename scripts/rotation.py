@@ -61,6 +61,10 @@ class RotationConfig:
     candidate_cooldown_seconds: int = 7200
     stale_after_seconds: int = 900
     transfer_timeout_seconds: int = 120
+    # Operator pin for a single-candidate experiment: when set, only this
+    # node may be selected (still subject to every eligibility exclusion);
+    # if it is not eligible, selection fails closed with no fallback.
+    pinned_candidate: str | None = None
 
     def validate(self) -> "RotationConfig":
         if self.min_interval_seconds <= 0 or self.max_interval_seconds < self.min_interval_seconds:
@@ -167,6 +171,11 @@ def select_candidate(nodes: list[dict], config: RotationConfig, *,
         nodes, config, current_controller_id=current_controller_id, now=now,
         last_failed_candidate=last_failed_candidate, last_failed_at=last_failed_at)
     if not eligible:
+        return None, excluded
+    if config.pinned_candidate:
+        for n in eligible:
+            if n.get("nodeId") == config.pinned_candidate:
+                return n, excluded
         return None, excluded
     pool = eligible
     if last_candidate and len(eligible) > 1:
