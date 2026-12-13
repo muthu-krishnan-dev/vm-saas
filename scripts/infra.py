@@ -825,22 +825,33 @@ def cmd_monitor_run(args) -> int:
             owner=identity, runner_id=identity,
             ttl_seconds=args.leadership_ttl,
             db_url_env=args.leadership_db_url_env)
-        acquired = leader.acquire()
-        if not acquired.get("ok") and getattr(args, "leadership_wait", False):
-            # Standby: poll the existing lease acquire until held. No
-            # monitoring cycle runs before this loop succeeds.
-            print(f"monitor: standby waiting for controller leadership "
+        def acquire_leadership(context: str, initial_delay: float = 0.0) -> dict:
+            """Acquire controller leadership via the existing lease session.
+
+            In standby (--leadership-wait) mode, poll until held; no
+            monitoring work happens before this returns ok. Otherwise a
+            single attempt (fail closed). KeyboardInterrupt propagates.
+            """
+            if initial_delay > 0:
+                _time.sleep(initial_delay)
+            acquired = leader.acquire()
+            if acquired.get("ok") or not getattr(args, "leadership_wait", False):
+                return acquired
+            print(f"monitor: standby ({context}) waiting for controller leadership "
                   f"(reason={acquired.get('reason')})", file=_sys.stderr)
-            try:
-                while not acquired.get("ok"):
-                    _time.sleep(5)
-                    acquired = leader.acquire()
-            except KeyboardInterrupt:
-                print("monitor: standby stopped before acquiring leadership; exiting cleanly",
-                      file=_sys.stderr)
-                store.conn.close()
-                monitor.release_single_instance_lock(lock_fd)
-                return 0
+            while not acquired.get("ok"):
+                _time.sleep(5)
+                acquired = leader.acquire()
+            return acquired
+
+        try:
+            acquired = acquire_leadership("startup")
+        except KeyboardInterrupt:
+            print("monitor: standby stopped before acquiring leadership; exiting cleanly",
+                  file=_sys.stderr)
+            store.conn.close()
+            monitor.release_single_instance_lock(lock_fd)
+            return 0
         if not acquired.get("ok"):
             print(f"monitor: ERROR could not acquire controller leadership "
                   f"({acquired.get('reason')}); refusing to run (fail closed)",
@@ -935,17 +946,29 @@ def cmd_monitor_run(args) -> int:
                 # under a new generation before any further writes).
                 hb = leader.heartbeat()
                 if not hb.get("ok"):
-                    print(f"monitor: leadership lost ({hb.get('reason')}); "
-                          "attempting reacquire under a new generation",
-                          file=_sys.stderr)
-                    reacq = leader.reacquire()
-                    if not reacq.get("ok"):
-                        print(f"monitor: ERROR leadership reacquire failed "
-                              f"({reacq.get('reason')}); exiting (fail closed)",
+                    if getattr(args, "leadership_wait", False):
+                        # Continuous-service standby: return to standby and
+                        # wait for a future turn instead of exiting (or
+                        # reacquiring aggressively — the short initial
+                        # delay lets the incoming leader's standby, polling
+                        # every 5 s, win the released lease first).
+                        print(f"monitor: leadership lost ({hb.get('reason')}); "
+                              "returning to standby", file=_sys.stderr)
+                        acquire_leadership("after leadership loss", initial_delay=6)
+                        print(f"monitor: leadership reacquired generation={leader.generation}",
                               file=_sys.stderr)
-                        return 2
-                    print(f"monitor: leadership reacquired generation={leader.generation}",
-                          file=_sys.stderr)
+                    else:
+                        print(f"monitor: leadership lost ({hb.get('reason')}); "
+                              "attempting reacquire under a new generation",
+                              file=_sys.stderr)
+                        reacq = leader.reacquire()
+                        if not reacq.get("ok"):
+                            print(f"monitor: ERROR leadership reacquire failed "
+                                  f"({reacq.get('reason')}); exiting (fail closed)",
+                                  file=_sys.stderr)
+                            return 2
+                        print(f"monitor: leadership reacquired generation={leader.generation}",
+                              file=_sys.stderr)
             try:
                 cycle(dt.datetime.now(dt.timezone.utc), source=source)
             except Exception as exc:
