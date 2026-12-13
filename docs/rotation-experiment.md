@@ -121,6 +121,17 @@ python3 scripts/infra.py rotation run --dry-run   # default: preview only, write
 python3 scripts/infra.py rotation run --execute --wake-policy NEXT_CANDIDATE --current-node <this-node-id>
 ```
 
+`rotation status` also reports `current_leader`, `leadership_generation`,
+`next_rotation_time`, `selected_candidate`, `candidate_readiness`,
+`wake_required`, and `monitoring_degraded` (no active leader or
+`HANDOVER_FAILED`). Readiness reasons distinguish `ready`,
+`sleeping_auto_paused`, `auto_paused_wake_in_progress`, `provider_stopped`
+(abort — never wake-retried, whatever the policy), `ssh_auth_or_config_failure`,
+`stale_evidence` and `health_<STATE>`. When the fleet monitor loop runs
+alongside rotation experiments it must be started with
+`--wake-policy next_candidate` (or `none`) so the loop itself never wakes
+the fleet; the CLI default remains legacy `episode` for existing users.
+
 Real execution is an operator tool for a maintenance window: it adopts the
 running leader's session on this host, so the monitor loop on the old
 controller will lose heartbeat and fail closed (existing rules) once the
@@ -173,12 +184,15 @@ the end.
    whether pause returned after stop. One trial is one sample — repeat
    before generalising; vary one knob (CPU vs memory) at a time.
 
-## 6. Phase C — rotation simulation (implemented)
+## 6. Phase C — rotation simulation (implemented, hardened 2026-12-13)
 
-`tests/test_rotation.py` (28 tests: exclusion matrix incl. `vm_lin`,
+`tests/test_rotation.py` (36 tests: exclusion matrix incl. `vm_lin`,
 deterministic seeded selection, repeat/least-used avoidance, cooldown,
-2–3 h interval bounds, readiness, plan states, wake-policy gates,
-one-wake-only, mutex-held abort, leader preservation, DB-error fail-closed)
+2–3 h interval bounds, distinct readiness reasons incl. provider-stopped
+abort-without-wake, plan states, wake-policy gates, one-wake-only across
+the fleet, mutex-held abort, takeover-timeout leader restore,
+interrupted-handover recovery both ways, leader preservation, DB-error
+fail-closed, recovery-subsystem untouched, monitor wake-policy mapping)
 and `tests/test_rotation_integration.py` (disposable PostgreSQL:
 schedule persistence across stores, real lease handover with generation
 increment + old-leader fencing, duplicate-controller refusal, history

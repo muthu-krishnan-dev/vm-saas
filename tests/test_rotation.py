@@ -136,6 +136,18 @@ class ReadinessTests(unittest.TestCase):
         self.assertFalse(rot.readiness(latest(provider_state="stopped"), now=NOW, stale_after_seconds=900)[0])
         self.assertFalse(rot.readiness(latest(health="SUSPECT"), now=NOW, stale_after_seconds=900)[0])
 
+    def test_distinct_reasons(self):
+        cases = [
+            (latest(health="SLEEPING"), "sleeping_auto_paused"),
+            (latest(health="AUTO_PAUSED"), "auto_paused_wake_in_progress"),
+            (latest(health="SUSPECT", ssh_state="auth_failed"), "ssh_auth_or_config_failure"),
+            (latest(ssh_state="provider_stopped"), "provider_stopped"),
+            (latest(seconds_ago=3600), "stale_evidence"),
+        ]
+        for row, expected in cases:
+            self.assertEqual(rot.readiness(row, now=NOW, stale_after_seconds=900),
+                             (False, expected), (row, expected))
+
 
 def state_row(**over):
     base = {"state": "ACTIVE", "current_controller": "ctrl_a", "next_candidate": None,
@@ -160,7 +172,8 @@ class PlanTests(unittest.TestCase):
                                  [node("cand1")], {"cand1": latest()}, now=NOW, config=CFG)
         self.assertEqual(plan["action"], "prepare")
         self.assertEqual(plan["candidate_id"], "cand1")
-        self.assertNotIn("wake_permitted", plan)
+        self.assertFalse(plan["wake_required"])
+        self.assertEqual(plan["candidate_readiness"], "ready")
 
     def test_due_sleeping_policy_none_aborts(self):
         plan = rot.plan_rotation(state_row(next_handover_at=NOW - timedelta(minutes=1)),
@@ -168,6 +181,20 @@ class PlanTests(unittest.TestCase):
                                  now=NOW, config=CFG)
         self.assertEqual(plan["action"], "abort")
         self.assertFalse(plan["wake_permitted"])
+        self.assertTrue(plan["wake_required"])
+        self.assertEqual(plan["candidate_readiness"], "sleeping_auto_paused")
+
+    def test_due_provider_stopped_aborts_even_with_wake_policy(self):
+        cfg = rot.RotationConfig(wake_policy="NEXT_CANDIDATE")
+        stopped = latest(health="UNAVAILABLE", ssh_state="provider_stopped",
+                         provider_state="stopped")
+        plan = rot.plan_rotation(state_row(next_handover_at=NOW - timedelta(minutes=1)),
+                                 [node("cand1")], {"cand1": stopped},
+                                 now=NOW, config=cfg)
+        self.assertEqual(plan["action"], "abort")
+        self.assertFalse(plan["wake_permitted"])
+        self.assertFalse(plan["wake_required"])
+        self.assertEqual(plan["candidate_readiness"], "provider_stopped")
 
     def test_due_sleeping_next_candidate_permits_one_wake(self):
         cfg = rot.RotationConfig(wake_policy="NEXT_CANDIDATE")
@@ -214,14 +241,18 @@ class FakeStore:
 
 
 class FakeOps:
-    def __init__(self, generation=1):
+    def __init__(self, generation=1, takeover_ok=True, status_override=None):
         self.generation = generation
         self.owner_name = "host-a"
         self.released = False
         self.ensured = False
         self.reacquired = False
+        self.takeover_ok = takeover_ok
+        self.status_override = status_override
 
     def _status(self):
+        if self.status_override is not None:
+            return self.status_override
         if self.released:
             return {"leader_active": True, "holder": "host-b", "generation": 2}
         return {"leader_active": True, "holder": self.owner_name, "generation": self.generation}
@@ -235,6 +266,8 @@ class FakeOps:
         return {"ok": True}
 
     def wait_for_takeover(self, generation_before, timeout):
+        if not self.takeover_ok:
+            return {"ok": False, "reason": "timeout"}
         status = self._status()
         if status["generation"] > generation_before:
             return {"ok": True, "generation": status["generation"], "holder": status["holder"]}
@@ -381,6 +414,92 @@ class ExecuteTests(unittest.TestCase):
                                       leadership_ops=FakeOps(), dry_run=False)
         self.assertEqual(result["outcome"], "wait")
         self.assertEqual(store.writes, [])
+
+
+    def test_provider_stopped_never_wakes(self):
+        store = FakeStore(due_state())
+        ops = FakeOps()
+        calls = []
+        stopped = latest(health="UNAVAILABLE", ssh_state="provider_stopped",
+                         provider_state="stopped")
+        result = rot.execute_rotation(
+            store, nodes=[node("cand1")], latest_by_id={"cand1": stopped},
+            now=NOW, config=rot.RotationConfig(wake_policy="NEXT_CANDIDATE"),
+            current_controller_id="ctrl_a", leadership_ops=ops,
+            wake_fn=lambda c, p: calls.append(c) or latest(),
+            dry_run=False, rng=random.Random(2))
+        self.assertEqual(result["outcome"], "failed_not_ready")
+        self.assertEqual(result["detail"]["reason"], "provider_stopped")
+        self.assertEqual(calls, [])
+        self.assertFalse(ops.released)
+
+    def test_takeover_timeout_restores_leadership(self):
+        store = FakeStore(due_state())
+        ops = FakeOps(takeover_ok=False)
+        result = rot.execute_rotation(
+            store, nodes=[node("cand1")], latest_by_id={"cand1": latest()},
+            now=NOW, config=CFG, current_controller_id="ctrl_a",
+            leadership_ops=ops, dry_run=False, rng=random.Random(2))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["outcome"], "failed_leadership")
+        self.assertTrue(ops.reacquired)
+        self.assertEqual(store.state["state"], "ACTIVE")
+        self.assertEqual(store.history[-1]["outcome"], "failed_leadership")
+
+    def test_interrupted_handover_recovered_as_succeeded(self):
+        # Old controller crashed mid-transfer; candidate already leads at gen 2.
+        state = state_row(state="LEADERSHIP_TRANSFER", next_candidate="cand1",
+                          leadership_generation=1,
+                          next_handover_at=NOW - timedelta(minutes=5))
+        store = FakeStore(state)
+        ops = FakeOps(status_override={"leader_active": True, "holder": "host-b",
+                                       "generation": 2})
+        result = rot.execute_rotation(
+            store, nodes=[node("cand1")], latest_by_id={}, now=NOW, config=CFG,
+            current_controller_id="ctrl_a", leadership_ops=ops, dry_run=False,
+            rng=random.Random(2))
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["recovered"])
+        self.assertEqual(store.state["current_controller"], "cand1")
+        self.assertEqual(store.history[-1]["outcome"], "succeeded")
+
+    def test_interrupted_handover_recovered_by_restoring_old_leader(self):
+        # Crash during preparation: original leader still holds gen 1.
+        state = state_row(state="CANDIDATE_PREPARING", next_candidate="cand1",
+                          leadership_generation=1,
+                          next_handover_at=NOW - timedelta(minutes=5))
+        store = FakeStore(state)
+        ops = FakeOps(status_override={"leader_active": True, "holder": "host-a",
+                                       "generation": 1})
+        result = rot.execute_rotation(
+            store, nodes=[node("cand1")], latest_by_id={}, now=NOW, config=CFG,
+            current_controller_id="ctrl_a", leadership_ops=ops, dry_run=False,
+            rng=random.Random(2))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["outcome"], "aborted_interrupted")
+        self.assertTrue(ops.reacquired)
+        self.assertEqual(store.state["state"], "ACTIVE")
+
+    def test_at_most_one_wake_across_fleet(self):
+        store = FakeStore(due_state())
+        ops = FakeOps()
+        calls = []
+        nodes = [node(f"cand{i}") for i in (1, 2, 3, 4)]
+        latest_map = {n["nodeId"]: latest("SLEEPING") for n in nodes}
+        result = rot.execute_rotation(
+            store, nodes=nodes, latest_by_id=latest_map, now=NOW,
+            config=rot.RotationConfig(wake_policy="NEXT_CANDIDATE"),
+            current_controller_id="ctrl_a", leadership_ops=ops,
+            wake_fn=lambda c, p: calls.append(c["nodeId"]) or latest("SLEEPING"),
+            dry_run=False, rng=random.Random(2))
+        self.assertEqual(result["outcome"], "failed_wake")
+        self.assertEqual(len(calls), 1)  # exactly the selected candidate, nobody else
+
+    def test_rotation_never_touches_recovery_subsystem(self):
+        source = (ROOT / "scripts" / "rotation.py").read_text()
+        self.assertNotIn("recovery_jobs", source)
+        self.assertNotIn("recovery_executor", source)
+        self.assertNotIn("recovery_policy", source)
 
 
 class WakePolicyTests(unittest.TestCase):

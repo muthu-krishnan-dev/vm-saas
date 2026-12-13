@@ -638,7 +638,17 @@ def cmd_rotation_status(args) -> int:
     sessions = {nid: rotation_mod.session_summary(nid, latest.get(nid))
                 for nid in ([current_id] if current_id else []) +
                 ([plan.get("candidate_id")] if plan.get("candidate_id") else [])}
+    leader_active = bool(leader.get("leader_active"))
+    degraded = (not leader_active) or (state or {}).get("state") == "HANDOVER_FAILED"
     emit({"ok": True, "rotation_state": state, "leadership": leader,
+          "current_leader": leader.get("holder") if leader_active else None,
+          "leadership_generation": leader.get("generation") if leader_active else None,
+          "leader_active": leader_active,
+          "next_rotation_time": (state or {}).get("next_handover_at"),
+          "selected_candidate": plan.get("candidate_id"),
+          "candidate_readiness": plan.get("candidate_readiness"),
+          "wake_required": plan.get("wake_required", False),
+          "monitoring_degraded": degraded,
           "plan": plan, "candidate_handover_counts": counts, "sessions": sessions,
           "note": "status uses persisted observations only; no VM is probed or woken"})
     return 0

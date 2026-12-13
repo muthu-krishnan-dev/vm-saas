@@ -180,6 +180,14 @@ def select_candidate(nodes: list[dict], config: RotationConfig, *,
 
 
 def readiness(latest: dict | None, *, now: datetime, stale_after_seconds: int) -> tuple[bool, str]:
+    """(ready, reason) from persisted evidence only — never probes.
+
+    Reasons distinguish the states rotation must treat differently:
+    ``ready``, ``no_observation(No_time)``, ``stale_evidence``,
+    ``provider_stopped`` (never wake-retried), ``ssh_auth_or_config_failure``,
+    ``sleeping_auto_paused``, ``auto_paused_wake_in_progress``, else
+    ``health_<STATE>``.
+    """
     if not latest:
         return False, "no_observation"
     observed = _aware(latest.get("observed_at") or latest.get("observedAt"))
@@ -187,13 +195,17 @@ def readiness(latest: dict | None, *, now: datetime, stale_after_seconds: int) -
         return False, "no_observation_time"
     if now - observed > timedelta(seconds=stale_after_seconds):
         return False, "stale_evidence"
-    if latest.get("provider_state") in ("stopped", "failed"):
+    if latest.get("provider_state") in ("stopped", "failed") or latest.get("ssh_state") == "provider_stopped":
         return False, "provider_stopped"
-    if latest.get("ssh_state") == "provider_stopped":
-        return False, "provider_stopped"
+    if latest.get("ssh_state") in ("auth_failed", "config_error"):
+        return False, "ssh_auth_or_config_failure"
     health = latest.get("health_state") or latest.get("healthState")
     if health in ("AVAILABLE", "BUSY"):
         return True, "ready"
+    if health in monitor.WAKE_HEALTH_STATES:
+        return False, "auto_paused_wake_in_progress"
+    if health == "SLEEPING":
+        return False, "sleeping_auto_paused"
     return False, f"health_{health or 'unknown'}"
 
 
@@ -235,19 +247,24 @@ def plan_rotation(state: dict | None, nodes: list[dict], latest_by_id: dict, *,
     cand_id = candidate.get("nodeId")
     ready, reason = readiness(latest_by_id.get(cand_id), now=now,
                               stale_after_seconds=config.stale_after_seconds)
-    if ready:
-        return {"action": "prepare", "due": True, "state": state_name, "candidate_id": cand_id,
-                "reason": "candidate_ready_no_wake_needed", "excluded": excluded,
-                "next_handover_at": next_at.isoformat() if next_at else None}
-    if config.wake_policy == "NEXT_CANDIDATE" and monitor._wake_eligible(candidate):
-        return {"action": "prepare", "due": True, "state": state_name, "candidate_id": cand_id,
-                "reason": f"candidate_not_ready:{reason}; one bounded wake permitted",
-                "wake_permitted": True, "excluded": excluded,
-                "next_handover_at": next_at.isoformat() if next_at else None}
-    return {"action": "abort", "due": True, "state": state_name, "candidate_id": cand_id,
-            "reason": f"candidate_not_ready:{reason}; wake_policy={config.wake_policy} permits no wake",
-            "wake_permitted": False, "excluded": excluded,
+    wakeable_reason = reason in ("sleeping_auto_paused", "auto_paused_wake_in_progress",
+                                 "stale_evidence", "no_observation", "no_observation_time")
+    base = {"due": True, "state": state_name, "candidate_id": cand_id,
+            "candidate_readiness": reason, "excluded": excluded,
             "next_handover_at": next_at.isoformat() if next_at else None}
+    if ready:
+        return {**base, "action": "prepare", "wake_required": False, "wake_permitted": False,
+                "reason": "candidate_ready_no_wake_needed"}
+    if reason == "provider_stopped":
+        return {**base, "action": "abort", "wake_required": False, "wake_permitted": False,
+                "reason": "candidate_provider_stopped: never wake-retried; dashboard/operator handling required"}
+    if config.wake_policy == "NEXT_CANDIDATE" and monitor._wake_eligible(candidate):
+        return {**base, "action": "prepare", "wake_required": bool(wakeable_reason),
+                "wake_permitted": True,
+                "reason": f"candidate_not_ready:{reason}; one bounded wake permitted"}
+    return {**base, "action": "abort", "wake_required": bool(wakeable_reason),
+            "wake_permitted": False,
+            "reason": f"candidate_not_ready:{reason}; wake_policy={config.wake_policy} permits no wake"}
 
 
 class RotationStore:
@@ -556,6 +573,11 @@ def execute_rotation(store: RotationStore, *, nodes: list[dict], latest_by_id: d
     ready, reason = readiness(row, now=now, stale_after_seconds=config.stale_after_seconds)
     wake_attempted = False
     if not ready:
+        if reason == "provider_stopped":
+            return _abort(store, state, outcome="failed_not_ready", now=now, rng=rng,
+                          config=config, candidate_id=cand_id, generation_before=gen_before,
+                          detail={"reason": reason, "provider_stopped": True,
+                                  "note": "provider-stopped candidates are never wake-retried"})
         if config.wake_policy != "NEXT_CANDIDATE":
             return _abort(store, state, outcome="failed_not_ready", now=now, rng=rng,
                           config=config, candidate_id=cand_id, generation_before=gen_before,
