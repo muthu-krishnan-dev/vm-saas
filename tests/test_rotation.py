@@ -358,6 +358,27 @@ class ExecuteTests(unittest.TestCase):
         self.assertEqual(store.state["last_candidate"], "cand1")
         self.assertEqual(store.history[-1]["detail"]["actual_controller"], "cand2")
 
+    def test_actual_holder_matches_stripped_instabox_hostname(self):
+        # Runner A: hostname instabox-linux-workspace, registry
+        # instabox_name linux-workspace — prefix-insensitive match required.
+        other = node("worker_mgmt")
+        other["metadata"] = {"instabox_name": "linux-workspace",
+                             "availability": {"idle_pause_possible": True}}
+        store = FakeStore(due_state())
+        ops = FakeOps(status_override={
+            "leader_active": True, "holder": "instabox-linux-workspace",
+            "generation": 2})
+        result = rot.execute_rotation(
+            store, nodes=[node("cand1"), other],
+            latest_by_id={"cand1": latest(), "worker_mgmt": latest()},
+            now=NOW, config=rot.RotationConfig(pinned_candidate="cand1"),
+            current_controller_id="ctrl_a", leadership_ops=ops, dry_run=False,
+            rng=random.Random(2))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(store.state["current_controller"], "worker_mgmt")
+        self.assertEqual(store.history[-1]["detail"]["actual_controller"],
+                         "worker_mgmt")
+
     def test_not_ready_none_never_wakes_and_preserves_leader(self):
         store = FakeStore(due_state())
         ops = FakeOps()

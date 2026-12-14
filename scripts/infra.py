@@ -981,7 +981,17 @@ def cmd_monitor_run(args) -> int:
             except Exception as exc:
                 if args.once:
                     raise
-                print(f"monitor: WARNING cycle failed ({exc}); continuing after backoff", file=_sys.stderr)
+                print(f"monitor: WARNING cycle failed ({exc}); reconnecting store "
+                      "and continuing after backoff", file=_sys.stderr)
+                try:
+                    store.conn.close()
+                except Exception:
+                    pass
+                try:
+                    store.conn = _monitor_store(args).conn
+                except Exception as exc2:
+                    print(f"monitor: WARNING store reconnect failed ({exc2}); "
+                          "retrying next cycle", file=_sys.stderr)
                 _time.sleep(30)
                 continue
             if args.once:

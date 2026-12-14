@@ -240,3 +240,76 @@ leader. Runner A runs from the repo checkout; logs/PIDs under `state/`
 - Recovery *execution* remains disabled everywhere (separate,
   simulation-only CLI; never invoked by this service). Recovery jobs
   remained 0 at first-tick verification.
+
+## Overnight freeze 2026-12-13/14 — root cause and self-SSH keepalive fix
+
+**Incident.** Brave led gen 18 from 16:14Z and froze ~17:02–17:07Z
+(Tailscale LastSeen for all four guests clustered 17:07–17:09Z; latest
+rows stopped ~17:01Z) **despite its keeper agent running** (pid 10619,
+guest-time elapsed 2222 s measured after thaw). Runner A's sandbox also
+auto-paused ~17:0xZ until ~01:17Z (~8.25 h). On resume Runner A acquired
+gen 20, its driver executed the overdue tick (history id 9,
+`brave_galaxy -> warm_brook`, gen 20→21, warm woken 01:18:14Z, acquired
+01:19:20Z). Before that, warm's gen-21 monitor wrote **zero**
+observations: its DB connection had died during the freeze and the loop
+retried the same dead connection forever (`connection is closed`).
+
+**Root cause.** Outbound DB polling and agent CPU/memory load do **not**
+reset a guest's idle-pause timer. The only signal proven to reset/resume
+a guest is an *inbound* SSH connection (the earlier probing model kept
+guests awake; rotation wake-probes resume them). Hairpin feasibility was
+tested on warm (warm→itself via `ssh.instabox.sh:2222` with the deployed
+automation key): `self-ssh-ok`, rc=0.
+
+**Fixes (this commit).**
+
+1. **Keeper self-SSH keepalive** (`activity_keeper.py`): while leader,
+   the keeper SSHes *its own guest* (`true`, deployed
+   `secrets/ssh/automation_ed25519` + `secrets/ssh/known_hosts`,
+   `BatchMode=yes`) every `--keepalive-seconds` (default 300; subprocess
+   timeout `--keepalive-timeout` 40). Self-connection is resolved from
+   the registry (`metadata.instabox_name == hostname`, ssh-type,
+   non-localhost only; Runner A resolves to *disabled* — its registry
+   connection is local). Standbys never self-SSH, so paused secondaries
+   are never woken by it. First attempt fires immediately on becoming
+   leader.
+2. **Monitor store reconnect** (`infra.py`): a cycle failure now closes
+   and recreates the monitoring store connection before backoff, so a
+   thawed guest recovers instead of spinning on a dead connection.
+3. **Rotation holder mapping** (`rotation.py`): takeover holder→node
+   matching is now `instabox-`-prefix-insensitive. Runner A's hostname
+   `instabox-linux-workspace` vs registry `instabox_name=linux-workspace`
+   previously mis-recorded `actual_controller` (history id 10 recorded
+   `brave_galaxy` while Runner A held gen 24). `rotation.py` is invoked
+   one-shot by the driver, so deploying it needed no process restarts.
+
+**Deployment.** `infra.py` + `activity_keeper.py` copied to all four
+guests' `~/fleetmon/scripts/`; monitors/keepers restarted (brave ~01:33Z,
+quick ~01:37Z, sleepy ~01:39Z, warm 01:40Z — Runner A grabbed gen 22 in
+warm's restart gap; Runner A then restarted with a 70 s gap so a guest
+took leadership: brave gen 23 at 01:41:05Z). `rotation.py` deployed to
+all guests afterwards (no restarts).
+
+**Proof (no external SSH to brave after 01:44:30Z).** Passive DB watch
+only: brave stayed gen 23, lease `renewed_at` advancing and
+`node_health_latest` cycling at 02:03Z, 02:12Z and 02:21Z — past the
+~35 min idle threshold with no external contact. Brave's keeper log
+shows **24× self-SSH keepalive rc=0** at 300 s intervals; agent pid 11115
+ran 7409 s guest-time and stopped cleanly on leadership loss
+(`stopping agent ... (not leader)`). The 03:43:51Z tick then executed
+unattended from brave's driver (history id 10, 03:44:43Z, succeeded,
+gen 23→24, wake attempted; selected candidate brave because persisted
+`current_controller` was still stale `warm_brook`/gen 21 — the shipped
+mismatch tolerance then recorded the actual holder). Runner A's standby
+won the released lease (60 s startup poll vs brave's 90 s after-loss
+delay); Runner A leads gen 24 and is writing rows. Next tick persisted:
+**2026-12-14 06:26:54Z**. Persisted `current_controller=brave_galaxy`
+still lags the actual leader (gens 22–24 were standby-acquired, not
+rotation transfers); the next successful tick re-syncs it via fix 3.
+
+**Tests.** Keeper 8 tests (5 new: resolution, localhost refusal, argv,
+due logic); keeper+rotation 50 PASS; full `tests/run_all.sh` PASS;
+gated rotation integration PASS on disposable `postgres:16` at
+`127.0.0.1:15432` (container removed after). Caveat: the 300 s keepalive
+interval is empirically proven only for brave's ~2 h shift; secondaries
+still freeze by design when not leader.

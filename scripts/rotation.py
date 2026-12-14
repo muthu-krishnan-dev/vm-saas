@@ -646,10 +646,13 @@ def execute_rotation(store: RotationStore, *, nodes: list[dict], latest_by_id: d
     # stay consistent; history records both selected and actual.
     holder = takeover.get("holder")
     actual_id = cand_id
+    holder_names = {holder, str(holder).removeprefix("instabox-")}
     for n in nodes:
         md = n.get("metadata") or {}
-        if holder in (md.get("instabox_name"), md.get("instabox_id"),
-                      n.get("nodeId"), n.get("name"), n.get("hostName")):
+        names = {md.get("instabox_name"), md.get("instabox_id"),
+                 n.get("nodeId"), n.get("name"), n.get("hostName")}
+        names |= {str(x).removeprefix("instabox-") for x in names if x}
+        if holder_names & names:
             actual_id = n.get("nodeId") or cand_id
             break
     history = store.append_history(
