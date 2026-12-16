@@ -8,7 +8,7 @@ ROOT="/data/home/infra-management"
 DASHBOARD_DIST="$ROOT/dashboard/dist"
 DEPLOY_ROOT="~/fleetmon/dashboard"
 DEPLOY_ABS="/data/home/fleetmon/dashboard"
-SCRIPTS="dashboard_server.py dashboard_service.py cloudflare_tunnel.py"
+SCRIPTS="dashboard_server.py dashboard_service.py cloudflare_tunnel.py leadership.py lease.py fleet_monitor.py infra_registry.py recovery_jobs.py rotation.py"
 SERVICES="dashboard.service cloudflare-tunnel.service"
 
 # VM SSH configs from registry
@@ -106,7 +106,9 @@ deploy_vm() {
   for s in $SCRIPTS; do
     run "$scp_cmd $ROOT/scripts/$s $user@$host:$DEPLOY_ROOT/scripts/"
   done
-  run "$ssh_cmd 'chmod +x $DEPLOY_ROOT/scripts/dashboard_server.py $DEPLOY_ROOT/scripts/dashboard_service.py $DEPLOY_ROOT/scripts/cloudflare_tunnel.py'"
+  for s in $SCRIPTS; do
+    run "$ssh_cmd 'chmod +x $DEPLOY_ROOT/scripts/$s'"
+  done
 
   # Copy secrets (neon envs + SSH key + known_hosts)
   for secret in neon-registry.env neon-monitoring.env neon-lease.env; do
