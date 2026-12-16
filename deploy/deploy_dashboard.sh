@@ -97,10 +97,10 @@ deploy_vm() {
   local scp_cmd="scp ${SCP_OPTS[@]}"
 
   # Create directories
-  run "$ssh_cmd 'mkdir -p $DEPLOY_ROOT/scripts $DEPLOY_ROOT/dashboard $DEPLOY_ROOT/secrets $DEPLOY_ROOT/state $DEPLOY_ROOT/logs'"
+  run "$ssh_cmd 'mkdir -p $DEPLOY_ROOT/scripts $DEPLOY_ROOT/dashboard/dist $DEPLOY_ROOT/secrets $DEPLOY_ROOT/state $DEPLOY_ROOT/logs'"
 
   # Copy dashboard assets
-  run "$scp_cmd $DASHBOARD_DIST/index.html $DASHBOARD_DIST/login.html $DASHBOARD_DIST/app.css $DASHBOARD_DIST/app.js $user@$host:$DEPLOY_ROOT/dashboard/"
+  run "$scp_cmd $DASHBOARD_DIST/index.html $DASHBOARD_DIST/login.html $DASHBOARD_DIST/app.css $DASHBOARD_DIST/app.js $user@$host:$DEPLOY_ROOT/dashboard/dist/"
 
   # Copy scripts
   for s in $SCRIPTS; do
