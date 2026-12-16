@@ -101,8 +101,8 @@ deploy_vm() {
   done
   run "$scp_cmd $KEY $KNOWN $user@$host:$DEPLOY_ROOT/secrets/"
 
-  # Create systemd service files
-  cat <<SVC | run "$ssh_cmd 'cat > /etc/systemd/system/dashboard.service'"
+  # Create systemd service files (with sudo)
+  cat <<SVC | run "$ssh_cmd 'sudo tee /etc/systemd/system/dashboard.service >/dev/null'"
 [Unit]
 Description=Fleet Dashboard (leader-only)
 After=network-online.target
@@ -111,19 +111,19 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=user
-WorkingDirectory=$DEPLOY_ROOT
-Environment=DASHBOARD_TOKEN=${DASHBOARD_TOKEN:-}
-ExecStart=$DEPLOY_ROOT/scripts/dashboard_service.py --host 127.0.0.1 --port 8099
+WorkingDirectory=/home/user/fleetmon/dashboard
+Environment=DASHBOARD_TOKEN=$DASHBOARD_TOKEN
+ExecStart=/home/user/fleetmon/dashboard/scripts/dashboard_service.py --host 127.0.0.1 --port 8099
 Restart=on-failure
 RestartSec=5
-StandardOutput=append:$DEPLOY_ROOT/logs/dashboard-service.log
-StandardError=append:$DEPLOY_ROOT/logs/dashboard-service.log
+StandardOutput=append:/home/user/fleetmon/dashboard/logs/dashboard-service.log
+StandardError=append:/home/user/fleetmon/dashboard/logs/dashboard-service.log
 
 [Install]
 WantedBy=multi-user.target
 SVC
 
-  cat <<SVC | run "$ssh_cmd 'cat > /etc/systemd/system/cloudflare-tunnel.service'"
+  cat <<SVC | run "$ssh_cmd 'sudo tee /etc/systemd/system/cloudflare-tunnel.service >/dev/null'"
 [Unit]
 Description=Cloudflare Tunnel for Fleet Dashboard (leader-only)
 After=network-online.target
@@ -132,12 +132,12 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=user
-WorkingDirectory=$DEPLOY_ROOT
-ExecStart=$DEPLOY_ROOT/scripts/cloudflare_tunnel.py --token ${CF_TOKEN:-} --poll-seconds 30
+WorkingDirectory=/home/user/fleetmon/dashboard
+ExecStart=/home/user/fleetmon/dashboard/scripts/cloudflare_tunnel.py --token ${CF_TOKEN:-} --poll-seconds 30
 Restart=on-failure
 RestartSec=5
-StandardOutput=append:$DEPLOY_ROOT/logs/cloudflare-tunnel.log
-StandardError=append:$DEPLOY_ROOT/logs/cloudflare-tunnel.log
+StandardOutput=append:/home/user/fleetmon/dashboard/logs/cloudflare-tunnel.log
+StandardError=append:/home/user/fleetmon/dashboard/logs/cloudflare-tunnel.log
 
 [Install]
 WantedBy=multi-user.target

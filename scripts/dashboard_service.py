@@ -112,7 +112,10 @@ def main(argv: list[str] | None = None) -> int:
                             "--host", args.host, "--port", str(args.port)]
                     if args.allow_no_auth:
                         argv.append("--allow-no-auth")
-                    child = subprocess.Popen(argv, cwd=str(ROOT))
+                    env = os.environ.copy()
+                    if not args.allow_no_auth:
+                        env.setdefault("DASHBOARD_TOKEN", os.environ.get("DASHBOARD_TOKEN", ""))
+                    child = subprocess.Popen(argv, cwd=str(ROOT), env=env)
                     print(f"dashboard-service: leader is this host; dashboard started pid={child.pid}",
                           flush=True)
             else:
