@@ -510,6 +510,7 @@ class FrontendWiringTests(unittest.TestCase):
         self.assertIn("/api/auth/status", login)
         self.assertIn("/api/login", login)
         self.assertNotIn("/api/healthz", login)
+        self.assertIn('$$("#stale-threshold, #default-limit, #chart-points").forEach', js)
 
     def test_js_syntax(self):
         import shutil

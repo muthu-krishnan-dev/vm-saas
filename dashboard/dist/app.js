@@ -425,7 +425,7 @@ const UI = {
       this.startAutoRefresh();
     });
     $("#animations")?.addEventListener("change", e => document.body.classList.toggle("no-anim", !e.target.checked));
-    $("#stale-threshold, #default-limit, #chart-points").forEach(el => el?.addEventListener("change", () => localStorage.setItem(el.id, el.value)));
+    $$("#stale-threshold, #default-limit, #chart-points").forEach(el => el?.addEventListener("change", () => localStorage.setItem(el.id, el.value)));
   },
   bindUserMenu() {
     const btn = $("#user-btn"), dropdown = $("#user-dropdown");
