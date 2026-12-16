@@ -888,7 +888,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "database unavailable"}, status=503)
 
     def _static(self, path: str) -> None:
-        name = "index.html" if path in ("/", "") else path.lstrip("/")
+        aliases = {"/": "index.html", "": "index.html", "/login": "login.html"}
+        name = aliases.get(path, path.lstrip("/"))
         if name not in STATIC_FILES:
             self._send_json({"error": "not found"}, status=404)
             return

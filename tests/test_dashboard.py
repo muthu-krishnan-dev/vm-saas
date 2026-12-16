@@ -384,6 +384,11 @@ class HttpTests(unittest.TestCase):
         self.assertIn("Fleet Management", body)
         self.assertIn("app.js", body)
 
+    def test_static_login_alias_served(self):
+        status, body = self._request("/login")
+        self.assertEqual(status, 200)
+        self.assertIn("Sign in to access", body)
+
     def test_static_traversal_rejected(self):
         status, _ = self._request("/../secrets/neon-lease.env")
         self.assertEqual(status, 404)
