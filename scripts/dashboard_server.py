@@ -17,23 +17,33 @@ rotation service is untouched and does not depend on this process.
 Credentials stay server-side (existing `secrets/neon-*.env` files);
 the browser only ever sees a curated projection — registry
 `connection` blocks (SSH users/hosts/key refs) are stripped. API
-access requires `DASHBOARD_TOKEN` (Bearer or `X-Dashboard-Token`)
-unless started with `--allow-no-auth` (loopback preview only).
+access accepts either a username/password session (`/api/login` sets
+an HttpOnly cookie) or the legacy `DASHBOARD_TOKEN` (Bearer,
+`X-Dashboard-Token`, or `?token=` for old tunnel links), unless
+started with `--allow-no-auth` (loopback preview only).
 
-Run:  DASHBOARD_TOKEN=... python3 scripts/dashboard_server.py
+Run:  DASHBOARD_USER=admin DASHBOARD_PASS_HASH=<sha256-hex> \
+          python3 scripts/dashboard_server.py
       -> http://127.0.0.1:8099/
+
+Set credentials in the environment or in `secrets/dashboard.env`
+(DASHBOARD_USER=..., DASHBOARD_PASS_HASH=...). Generating a sha256
+hash: `printf '%s' 'password' | sha256sum`.
 """
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import hmac
 import json
 import os
+import secrets
 import subprocess
 import sys
 import threading
 import time
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
@@ -46,10 +56,98 @@ STALE_AFTER_SECONDS = 900  # mirrors MonitorConfig.stale_after default
 MAX_LIMIT = 200
 DEFAULT_LIMIT = 50
 
+# Session store (in-memory; single process, accessed by handler threads).
+SESSIONS: dict[str, dict] = {}
+SESSION_TTL_SECONDS = 8 * 3600  # 8 hours
+SESSION_COOKIE = "fleet_dashboard_session"
+SESSION_LOCK = threading.Lock()
+
+# Resolved after load_envs() so secrets/dashboard.env is honoured.
+DASHBOARD_USER = "admin"
+DASHBOARD_PASS_HASH = ""
+
+
+def login_enabled() -> bool:
+    return bool(DASHBOARD_USER and DASHBOARD_PASS_HASH)
+
+
+def username_matches(username: str) -> bool:
+    return hmac.compare_digest(username, DASHBOARD_USER)
+
+
+def verify_password(password: str) -> bool:
+    """Verify against a bcrypt hash or a sha256 hex digest."""
+    stored = DASHBOARD_PASS_HASH.strip()
+    if not stored:
+        return False
+    if stored.startswith("$2"):
+        try:
+            import bcrypt  # optional, only when a bcrypt hash is configured
+        except ImportError:
+            return False
+        try:
+            return bcrypt.checkpw(password.encode(), stored.encode())
+        except (TypeError, ValueError):
+            return False
+    if len(stored) == 64 and all(c in "0123456789abcdefABCDEF" for c in stored):
+        digest = hashlib.sha256(password.encode()).hexdigest()
+        return hmac.compare_digest(digest, stored.lower())
+    return False
+
+
+def create_session(username: str) -> str:
+    session_id = secrets.token_urlsafe(32)
+    now = time.time()
+    with SESSION_LOCK:
+        SESSIONS[session_id] = {
+            "username": username,
+            "created": now,
+            "expires": now + SESSION_TTL_SECONDS,
+        }
+    return session_id
+
+
+def get_session(session_id: str) -> dict | None:
+    with SESSION_LOCK:
+        session = SESSIONS.get(session_id)
+        if not session:
+            return None
+        if time.time() > session["expires"]:
+            SESSIONS.pop(session_id, None)
+            return None
+        session["expires"] = time.time() + SESSION_TTL_SECONDS
+        return dict(session)
+
+
+def delete_session(session_id: str) -> None:
+    with SESSION_LOCK:
+        SESSIONS.pop(session_id, None)
+
+
+def parse_cookie(cookie_header: str) -> dict:
+    cookie = SimpleCookie()
+    try:
+        cookie.load(cookie_header)
+    except CookieError:
+        return {}
+    return {k: v.value for k, v in cookie.items()}
+
+
+def session_cookie_header(self, session_id: str | None = None) -> str:
+    """HttpOnly session cookie; Secure when the proxy marks HTTPS."""
+    forwarded = self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
+    secure = ("; Secure" if forwarded == "https"
+              or self.headers.get("X-Forwarded-Ssl", "").lower() == "on" else "")
+    if session_id is None:
+        return f"{SESSION_COOKIE}=; HttpOnly{secure}; SameSite=Lax; Path=/; Max-Age=0"
+    return (f"{SESSION_COOKIE}={session_id}; HttpOnly{secure}; "
+            f"SameSite=Lax; Path=/; Max-Age={SESSION_TTL_SECONDS}")
+
 
 def load_envs() -> None:
     """Load existing server-side env files (same set the keeper/CLI use)."""
-    for name in ("neon-registry.env", "neon-monitoring.env", "neon-lease.env"):
+    for name in ("neon-registry.env", "neon-monitoring.env", "neon-lease.env",
+                 "dashboard.env"):
         path = ROOT / "secrets" / name
         if not path.exists():
             continue
@@ -65,6 +163,8 @@ def load_envs() -> None:
 
 
 load_envs()  # before schema-bearing module imports (they read env at import)
+DASHBOARD_USER = os.environ.get("DASHBOARD_USER", "admin")
+DASHBOARD_PASS_HASH = os.environ.get("DASHBOARD_PASS_HASH", "")
 
 import fleet_monitor as monitor  # noqa: E402
 import infra_registry as registry  # noqa: E402
@@ -678,6 +778,7 @@ def _public_metrics(metrics: dict) -> dict:
 # --------------------------------------------------------------------------
 
 STATIC_FILES = {"index.html": "text/html; charset=utf-8",
+                "login.html": "text/html; charset=utf-8",
                 "app.css": "text/css; charset=utf-8",
                 "app.js": "text/javascript; charset=utf-8"}
 
@@ -685,34 +786,43 @@ STATIC_FILES = {"index.html": "text/html; charset=utf-8",
 class DashboardHandler(BaseHTTPRequestHandler):
     service: DashboardService = None  # type: ignore[assignment]
     token: str | None = None
+    login_enabled: bool = False
     server_version = "FleetDashboard/1.0"
 
     def log_message(self, fmt, *args):  # keep stdout clean; log to stderr
         sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
 
     # -- helpers ---------------------------------------------------------
-    def _send_json(self, payload: dict, status: int = 200) -> None:
+    def _send_json(self, payload: dict, status: int = 200,
+                   headers: dict[str, str] | None = None) -> None:
         body = json.dumps(payload, default=jsonable).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
+    def _session_id(self) -> str | None:
+        cookies = parse_cookie(self.headers.get("Cookie") or "")
+        return cookies.get(SESSION_COOKIE)
+
     def _authorized(self) -> bool:
-        if not self.token:
+        if not self.token and not self.login_enabled:
+            return True  # --allow-no-auth
+        session_id = self._session_id()
+        if session_id and get_session(session_id):
             return True
-        # Check header (Bearer or X-Dashboard-Token)
+        if not self.token:
+            return False
         presented = self.headers.get("X-Dashboard-Token") or ""
         auth = self.headers.get("Authorization") or ""
         if auth.lower().startswith("bearer "):
             presented = auth[7:].strip()
-        # Also allow token via query param ?token=... for tunnel access
-        if not presented:
-            parsed = urlparse(self.path)
-            query = parse_qs(parsed.query)
-            presented = query.get("token", [""])[0]
+        if not presented:  # legacy tunnel links: ?token=...
+            presented = parse_qs(urlparse(self.path).query).get("token", [""])[0]
         return hmac.compare_digest(presented, self.token)
 
     def _guarded(self, fn, status_ok: int = 200) -> None:
@@ -745,6 +855,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self._static(path)
 
     def _api(self, path: str, query: dict) -> None:
+        if path == "/api/auth/status":
+            self._send_json({"ok": True, "authenticated": True})
+            return
         svc = self.service
         limit = clamp_limit(query.get("limit"))
         try:
@@ -794,7 +907,54 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def _method_not_allowed(self):
         self._send_json({"error": "method not allowed (read-only API)"}, status=405)
 
-    do_POST = _method_not_allowed
+    # -- auth endpoints ------------------------------------------------------
+    def do_POST(self):  # noqa: N802
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if path == "/api/login":
+            self._handle_login()
+            return
+        if path == "/api/logout":
+            self._handle_logout()
+            return
+        self._method_not_allowed()
+
+    def _handle_login(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except (TypeError, ValueError):
+            self._send_json({"error": "invalid request"}, status=400)
+            return
+        if length <= 0 or length > 4096:
+            self._send_json({"error": "invalid request"}, status=400)
+            return
+        try:
+            data = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json({"error": "invalid json"}, status=400)
+            return
+        if not isinstance(data, dict):
+            self._send_json({"error": "invalid json"}, status=400)
+            return
+        username = str(data.get("username") or "")
+        password = str(data.get("password") or "")
+        if (self.login_enabled and username_matches(username)
+                and verify_password(password)):
+            session_id = create_session(username)
+            self._send_json(
+                {"ok": True, "username": username},
+                headers={"Set-Cookie": session_cookie_header(self, session_id)})
+            return
+        self._send_json({"error": "invalid credentials"}, status=401)
+
+    def _handle_logout(self) -> None:
+        session_id = self._session_id()
+        if session_id:
+            delete_session(session_id)
+        self._send_json(
+            {"ok": True},
+            headers={"Set-Cookie": session_cookie_header(self, None)})
+
     do_PUT = _method_not_allowed
     do_PATCH = _method_not_allowed
     do_DELETE = _method_not_allowed
@@ -825,22 +985,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8099)
     parser.add_argument("--allow-no-auth", action="store_true",
-                        help="Loopback preview without DASHBOARD_TOKEN (not for shared hosts)")
+                        help="Loopback preview without any auth configured (not for shared hosts)")
     args = parser.parse_args(argv)
     token = os.environ.get("DASHBOARD_TOKEN") or None
-    if not token and not args.allow_no_auth:
-        print("dashboard: DASHBOARD_TOKEN is not set; refusing to start. "
-              "Set it, or pass --allow-no-auth for a loopback-only preview.",
+    password_login = login_enabled()
+    if not token and not password_login and not args.allow_no_auth:
+        print("dashboard: no auth configured; refusing to start. "
+              "Set DASHBOARD_USER + DASHBOARD_PASS_HASH (or legacy DASHBOARD_TOKEN), "
+              "or pass --allow-no-auth for a loopback-only preview.",
               file=sys.stderr)
         return 2
-    if not token:
+    if not token and not password_login:
         print("dashboard: WARNING --allow-no-auth: API is unauthenticated",
               file=sys.stderr)
     DashboardHandler.service = wrap_provider(NeonProvider())
     DashboardHandler.token = token
+    DashboardHandler.login_enabled = password_login
     server = ThreadingHTTPServer((args.host, args.port), DashboardHandler)
     print(f"dashboard: listening on http://{args.host}:{args.port}/ "
-          f"(read-only; auth={'on' if token else 'off'})", flush=True)
+          f"(read-only; token={'on' if token else 'off'}, "
+          f"login={'on' if password_login else 'off'})", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

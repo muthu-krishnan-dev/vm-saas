@@ -3,12 +3,14 @@
 read-only provider, HTTP auth/error behavior, secret stripping, and
 frontend state wiring. No database, no VM contact."""
 import datetime as dt
+import hashlib
 import json
 import sys
 import threading
 import unittest
 import urllib.error
 import urllib.request
+from http.cookiejar import CookieJar
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -387,27 +389,122 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(status, 404)
 
 
+class LoginHttpTests(unittest.TestCase):
+    USER = "admin"
+    PASSWORD = "s3cret-dashboard-pass"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.old_user = dash.DASHBOARD_USER
+        cls.old_hash = dash.DASHBOARD_PASS_HASH
+        dash.DASHBOARD_USER = cls.USER
+        dash.DASHBOARD_PASS_HASH = hashlib.sha256(cls.PASSWORD.encode()).hexdigest()
+        cls.provider = FakeProvider()
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), dash.DashboardHandler)
+        cls.port = cls.server.server_address[1]
+        dash.DashboardHandler.service = dash.wrap_provider(cls.provider)
+        dash.DashboardHandler.token = None
+        dash.DashboardHandler.login_enabled = True
+        cls.jar = CookieJar()
+        cls.opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(cls.jar))
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        dash.DASHBOARD_USER = cls.old_user
+        dash.DASHBOARD_PASS_HASH = cls.old_hash
+        dash.DashboardHandler.token = None
+        dash.DashboardHandler.login_enabled = False
+
+    def _request(self, path, method="GET", data=None, opener=None):
+        body = json.dumps(data).encode("utf-8") if data is not None else None
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", data=body, method=method)
+        if body is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with (opener or self.opener).open(req, timeout=10) as resp:
+                return resp.status, resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode("utf-8")
+
+    def _login(self, username=USER, password=PASSWORD, opener=None):
+        return self._request("/api/login", method="POST",
+                             data={"username": username, "password": password},
+                             opener=opener)
+
+    def test_auth_status_requires_session(self):
+        opener = urllib.request.build_opener()
+        status, _ = self._request("/api/auth/status", opener=opener)
+        self.assertEqual(status, 401)
+
+    def test_bad_credentials_rejected(self):
+        jar = CookieJar()
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(jar))
+        status, body = self._login(password="wrong", opener=opener)
+        self.assertEqual(status, 401)
+        self.assertIn("invalid credentials", body)
+        self.assertEqual(list(jar), [])
+
+    def test_login_sets_httponly_cookie_and_grants_reads(self):
+        status, body = self._login()
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["username"], self.USER)
+        cookies = [c for c in self.jar if c.name == dash.SESSION_COOKIE]
+        self.assertEqual(len(cookies), 1)
+        self.assertTrue(cookies[0].has_nonstandard_attr("HttpOnly"))
+        status, body = self._request("/api/auth/status")
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["authenticated"])
+        status, body = self._request("/api/overview")
+        self.assertEqual(status, 200)
+        self.assertNotIn(SECRET_USER, body)
+
+    def test_logout_clears_session(self):
+        status, _ = self._login()
+        self.assertEqual(status, 200)
+        status, _ = self._request("/api/logout", method="POST", data={})
+        self.assertEqual(status, 200)
+        status, _ = self._request("/api/overview")
+        self.assertEqual(status, 401)
+
+
 class FrontendWiringTests(unittest.TestCase):
     def test_frontend_has_loading_error_empty_states(self):
         js = (ROOT / "dashboard" / "app.js").read_text(encoding="utf-8")
         html = (ROOT / "dashboard" / "index.html").read_text(encoding="utf-8")
-        # loading state handling
         self.assertIn("loading", html)
         self.assertIn('classList.remove("loading")', js)
-        # error state + retry
         self.assertIn("error-banner", html)
         self.assertIn("Retry", html)
         self.assertIn("error-detail", js)
-        # unauthorized token prompt (frontend auth state)
         self.assertIn("401", js)
         self.assertIn("dashToken", js)
-        # empty states for every section
+        self.assertIn("/login.html", js)
+        self.assertNotIn("prompt(", js)
         for marker in ("fleet-empty", "history-empty", "obs-empty",
                        "recovery-empty", "failures-empty", "gaps-empty"):
             self.assertIn(marker, html, marker)
-        # no write-shaped fetch usage
         self.assertNotIn('method: "POST"', js)
         self.assertNotIn("method: 'POST'", js)
+
+    def test_dist_uses_cookie_login(self):
+        js = (ROOT / "dashboard" / "dist" / "app.js").read_text(encoding="utf-8")
+        html = (ROOT / "dashboard" / "dist" / "index.html").read_text(encoding="utf-8")
+        login = (ROOT / "dashboard" / "dist" / "login.html").read_text(encoding="utf-8")
+        self.assertIn("/api/auth/status", js)
+        self.assertIn("/api/login", js)
+        self.assertIn('credentials: "include"', js)
+        self.assertIn('data-action="logout"', html)
+        self.assertIn("Sign out", html)
+        self.assertIn("/api/auth/status", login)
+        self.assertIn("/api/login", login)
+        self.assertNotIn("/api/healthz", login)
 
     def test_js_syntax(self):
         import shutil
@@ -415,9 +512,10 @@ class FrontendWiringTests(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.skipTest("node not available for JS syntax check")
-        proc = subprocess.run([node, "--check", str(ROOT / "dashboard" / "app.js")],
-                              capture_output=True, text=True, timeout=30)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for rel in ("dashboard/app.js", "dashboard/dist/app.js"):
+            proc = subprocess.run([node, "--check", str(ROOT / rel)],
+                                  capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 if __name__ == "__main__":

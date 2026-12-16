@@ -33,7 +33,8 @@ def should_run(holder: str | None, hostname: str) -> bool:
 
 
 def load_envs() -> None:
-    for name in ("neon-registry.env", "neon-monitoring.env", "neon-lease.env"):
+    for name in ("neon-registry.env", "neon-monitoring.env", "neon-lease.env",
+                 "dashboard.env"):
         path = ROOT / "secrets" / name
         if not path.exists():
             continue
@@ -88,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="127.0.0.1", help="Dashboard bind host (loopback only)")
     parser.add_argument("--port", type=int, default=8099, help="Dashboard port")
     parser.add_argument("--allow-no-auth", action="store_true",
-                        help="Loopback preview without DASHBOARD_TOKEN (not for shared hosts)")
+                        help="Loopback preview without any dashboard auth (not for shared hosts)")
     parser.add_argument("--poll-seconds", type=int, default=30,
                         help="Leadership poll interval seconds")
     parser.add_argument("--control-db-url-env", default=leadership_mod.DEFAULT_DB_URL_ENV)

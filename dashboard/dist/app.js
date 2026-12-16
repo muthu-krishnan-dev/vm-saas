@@ -63,16 +63,27 @@ const Toast = {
 const API = {
   base: "",
   token: null,
-  async request(path) {
-    const headers = { "Cache-Control": "no-store" };
-    // Prefer stored token, then URL query param ?token=
-    const urlToken = new URLSearchParams(window.location.search).get("token");
-    const token = this.token || urlToken;
-    if (token) headers["X-Dashboard-Token"] = token;
-    const resp = await fetch(path, { headers });
-    if (resp.status === 401) {
-      const entered = prompt("Dashboard token required:");
-      if (entered) { this.token = entered; sessionStorage.setItem("dashToken", entered); return this.request(path); }
+  initToken() {
+    const fromUrl = new URLSearchParams(window.location.search).get("token");
+    if (fromUrl) {
+      sessionStorage.setItem("dashToken", fromUrl);
+      const url = new URL(window.location.href);
+      url.searchParams.delete("token");
+      window.history.replaceState(null, "", url);
+    }
+    this.token = sessionStorage.getItem("dashToken") || null;
+  },
+  async request(path, options = {}) {
+    const headers = { "Cache-Control": "no-store", ...(options.headers || {}) };
+    if (options.body && !(options.body instanceof FormData)) {
+      headers["Content-Type"] = "application/json";
+    }
+    if (this.token) headers["X-Dashboard-Token"] = this.token;
+    const resp = await fetch(path, { ...options, headers, credentials: "include" });
+    if (resp.status === 401 && path !== "/api/login"
+        && !window.location.pathname.includes("login")) {
+      const next = encodeURIComponent(window.location.pathname + window.location.search);
+      window.location.href = `/login.html?next=${next}`;
       throw new Error("unauthorized");
     }
     if (!resp.ok) {
@@ -82,6 +93,11 @@ const API = {
     }
     return resp.json();
   },
+  get: (path) => this.request(path),
+  post: (path, body) => this.request(path, { method: "POST", body: JSON.stringify(body) }),
+  login: (username, password) => this.post("/api/login", { username, password }),
+  logout: () => this.post("/api/logout", {}),
+  checkAuth: () => this.get("/api/auth/status"),
   overview: () => this.request("/api/overview"),
   nodes: () => this.request("/api/nodes"),
   leadership: (limit = 50) => this.request(`/api/leadership?limit=${limit}`),
@@ -100,14 +116,29 @@ const State = {
   autoRefresh: true,
   refreshInterval: null,
   expandedRows: new Set(),
+  username: "dashboard",
   init() {
-    this.token = sessionStorage.getItem("dashToken") || null;
-    API.token = this.token;
+    API.initToken();
+    this.token = API.token;
+    this.username = sessionStorage.getItem("dashUser") || "dashboard";
+    const label = $("user-name");
+    if (label) label.textContent = this.username;
     this.autoRefresh = localStorage.getItem("autoRefresh") !== "false";
-    $("#auto-refresh")?.checked = this.autoRefresh;
+    const autoRefreshEl = $("#auto-refresh");
+    if (autoRefreshEl) autoRefreshEl.checked = this.autoRefresh;
   },
-  setToken(t) { this.token = t; API.token = t; sessionStorage.setItem("dashToken", t); },
-  clearToken() { this.token = null; API.token = null; sessionStorage.removeItem("dashToken"); }
+  setToken(t) {
+    this.token = t; API.token = t;
+    if (t) sessionStorage.setItem("dashToken", t);
+    else sessionStorage.removeItem("dashToken");
+  },
+  clearToken() { this.setToken(null); },
+  async logout() {
+    try { await API.logout(); } catch {}
+    this.setToken(null);
+    sessionStorage.removeItem("dashUser");
+    window.location.href = "/login.html";
+  }
 };
 
 // ── Rendering ──────────────────────────────────────────────────────────
@@ -337,7 +368,7 @@ const Render = {
 // ── UI Controller ──────────────────────────────────────────────────────
 const UI = {
   refreshing: false,
-  init() {
+  async init() {
     this.bindNavigation();
     this.bindActions();
     this.bindSettings();
@@ -346,6 +377,11 @@ const UI = {
     Theme.init();
     State.init();
     Toast.init();
+    try {
+      await API.checkAuth();
+    } catch {
+      return;
+    }
     this.startAutoRefresh();
     this.refresh();
     $("#build-time").textContent = new Date().toISOString().split("T")[0];
@@ -398,7 +434,7 @@ const UI = {
       const action = e.target.closest("[data-action]")?.dataset.action;
       if (action === "refresh") this.refresh();
       else if (action === "toggle-auto") { const cb = $("#auto-refresh"); cb.checked = !cb.checked; cb.dispatchEvent(new Event("change")); }
-      else if (action === "logout") { State.clearToken(); Toast.show("Token cleared", "info"); }
+      else if (action === "logout") { State.logout(); return; }
       dropdown.hidden = true; btn.setAttribute("aria-expanded", "false");
     });
     document.addEventListener("click", e => { if (!btn?.contains(e.target) && !dropdown?.contains(e.target)) { dropdown.hidden = true; btn.setAttribute("aria-expanded", "false"); } });
@@ -462,7 +498,9 @@ const UI = {
 };
 
 // ── Boot ───────────────────────────────────────────────────────────────
-document.addEventListener("DOMContentLoaded", () => UI.init());
+document.addEventListener("DOMContentLoaded", () => {
+  UI.init().catch(err => console.error("dashboard init failed", err));
+});
 
 // ── Keyboard shortcuts ─────────────────────────────────────────────────
 document.addEventListener("keydown", (e) => {

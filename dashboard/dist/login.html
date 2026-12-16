@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign In — Fleet Management Dashboard</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap" media="print" onload="this.media='all'">
+<noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap"></noscript>
+<link rel="stylesheet" href="app.css">
+<style>
+  .login-page { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; }
+  .login-card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 40px 36px; width: 100%; max-width: 380px; box-shadow: var(--shadow-lg); }
+  .login-header { text-align: center; margin-bottom: 28px; }
+  .login-header .brand-mark { margin: 0 auto 16px; }
+  .login-header h1 { font-size: 22px; font-weight: 700; margin-bottom: 6px; }
+  .login-header p { color: var(--text-muted); font-size: 14px; }
+  .form-group { margin-bottom: 20px; }
+  .form-group label { display: block; font-size: 13px; font-weight: 500; color: var(--text-secondary); margin-bottom: 8px; }
+  .form-group input { width: 100%; padding: 12px 14px; border-radius: var(--radius-sm); border: 1px solid var(--border); background: var(--bg); color: var(--text); font: inherit; font-size: 14px; transition: border-color var(--transition), box-shadow var(--transition); }
+  .form-group input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  .btn-primary { width: 100%; padding: 12px; font-size: 14px; font-weight: 600; }
+  .login-footer { text-align: center; margin-top: 20px; color: var(--text-muted); font-size: 13px; }
+  .error-msg { background: var(--danger-soft); border: 1px solid rgba(242,109,109,0.3); color: var(--danger); padding: 10px 14px; border-radius: var(--radius-sm); margin-bottom: 20px; font-size: 13px; display: none; }
+  .error-msg.visible { display: block; animation: slideDown 200ms ease-out; }
+</style>
+</head>
+<body>
+<div class="login-page">
+  <div class="login-card">
+    <header class="login-header">
+      <div class="brand-mark" aria-hidden="true"></div>
+      <h1>Fleet Management</h1>
+      <p>Sign in to access the dashboard</p>
+    </header>
+
+    <div id="error-msg" class="error-msg" role="alert"></div>
+
+    <form id="login-form" novalidate>
+      <div class="form-group">
+        <label for="username">Username</label>
+        <input type="text" id="username" name="username" autocomplete="username" required autofocus placeholder="admin">
+      </div>
+      <div class="form-group">
+        <label for="password">Password</label>
+        <input type="password" id="password" name="password" autocomplete="current-password" required placeholder="••••••••">
+      </div>
+      <button type="submit" class="btn btn-primary" id="submit-btn">Sign In</button>
+    </form>
+
+    <footer class="login-footer">
+      <p>Fleet Management Dashboard v1.0.0 · Read-only visualization layer</p>
+    </footer>
+  </div>
+</div>
+
+<script>
+(function() {
+  "use strict";
+  const form = document.getElementById("login-form");
+  const errorMsg = document.getElementById("error-msg");
+  const submitBtn = document.getElementById("submit-btn");
+  const params = new URLSearchParams(window.location.search);
+  const urlToken = params.get("token");
+
+  if (urlToken) {
+    sessionStorage.setItem("dashToken", urlToken);
+    params.delete("token");
+    const query = params.toString();
+    window.history.replaceState(null, "", window.location.pathname + (query ? `?${query}` : ""));
+  }
+
+  function destination() {
+    const next = params.get("next") || "/";
+    return next.startsWith("/") && !next.startsWith("//") ? next : "/";
+  }
+
+  async function login(username, password) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Signing in…";
+    errorMsg.classList.remove("visible");
+    errorMsg.textContent = "";
+
+    try {
+      const resp = await fetch("/api/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+        body: JSON.stringify({ username, password }),
+        credentials: "include"
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || "Login failed");
+      if (data.ok) {
+        sessionStorage.setItem("dashUser", data.username || username);
+        window.location.href = destination();
+      }
+    } catch (err) {
+      errorMsg.textContent = err.message || "Login failed";
+      errorMsg.classList.add("visible");
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "Sign In";
+    }
+  }
+
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const username = form.username.value.trim();
+    const password = form.password.value;
+    if (!username || !password) return;
+    login(username, password);
+  });
+
+  fetch("/api/auth/status", { credentials: "include" })
+    .then(r => { if (r.ok) window.location.href = destination(); })
+    .catch(() => { /* not authenticated, show login */ });
+})();
+</script>
+</body>
+</html>

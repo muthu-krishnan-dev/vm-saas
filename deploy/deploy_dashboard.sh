@@ -46,6 +46,8 @@ Usage: $0 [options]
   --cloudflare-token TOKEN    Cloudflare tunnel token for platform.qzz.io
   --cloudflare-creds FILE     Alternative: credentials file + tunnel ID
   --tunnel-id UUID            Tunnel UUID (with --cloudflare-creds)
+  --dashboard-user USER       Username for cookie login (default: admin)
+  --dashboard-pass-hash HASH  sha256 hex password hash (or use secrets/dashboard.env)
   --skip-worker               Skip worker_mgmt (Runner A) deploy
   --dry-run                   Show commands without executing
 EOF
@@ -54,6 +56,8 @@ EOF
 CF_TOKEN=""
 CF_CREDS=""
 CF_TUNNEL_ID=""
+DASHBOARD_USER="admin"
+DASHBOARD_PASS_HASH="${DASHBOARD_PASS_HASH:-}"
 SKIP_WORKER=0
 DRY_RUN=0
 
@@ -62,6 +66,8 @@ while [[ $# -gt 0 ]]; do
     --cloudflare-token) CF_TOKEN="$2"; shift 2;;
     --cloudflare-creds) CF_CREDS="$2"; shift 2;;
     --tunnel-id) CF_TUNNEL_ID="$2"; shift 2;;
+    --dashboard-user) DASHBOARD_USER="$2"; shift 2;;
+    --dashboard-pass-hash) DASHBOARD_PASS_HASH="$2"; shift 2;;
     --skip-worker) SKIP_WORKER=1; shift;;
     --dry-run) DRY_RUN=1; shift;;
     *) echo "Unknown option: $1"; usage; exit 1;;
@@ -69,7 +75,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 run() {
-  if [[ $DRY_RUN -eq 1 ]]; then echo "+ $*"; else eval "$*"; fi
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "+ $*"
+    cat >/dev/null || true
+  else
+    eval "$*"
+  fi
 }
 
 deploy_vm() {
@@ -88,7 +99,7 @@ deploy_vm() {
   run "$ssh_cmd 'mkdir -p $DEPLOY_ROOT/scripts $DEPLOY_ROOT/dashboard $DEPLOY_ROOT/secrets $DEPLOY_ROOT/state $DEPLOY_ROOT/logs'"
 
   # Copy dashboard assets
-  run "$scp_cmd $DASHBOARD_DIST/index.html $DASHBOARD_DIST/app.css $DASHBOARD_DIST/app.js $user@$host:$DEPLOY_ROOT/dashboard/"
+  run "$scp_cmd $DASHBOARD_DIST/index.html $DASHBOARD_DIST/login.html $DASHBOARD_DIST/app.css $DASHBOARD_DIST/app.js $user@$host:$DEPLOY_ROOT/dashboard/"
 
   # Copy scripts
   for s in $SCRIPTS; do
@@ -99,7 +110,17 @@ deploy_vm() {
   for secret in neon-registry.env neon-monitoring.env neon-lease.env; do
     run "$scp_cmd $ROOT/secrets/$secret $user@$host:$DEPLOY_ROOT/secrets/"
   done
+  if [[ -f "$ROOT/secrets/dashboard.env" ]]; then
+    run "$scp_cmd $ROOT/secrets/dashboard.env $user@$host:$DEPLOY_ROOT/secrets/"
+  fi
   run "$scp_cmd $KEY $KNOWN $user@$host:$DEPLOY_ROOT/secrets/"
+
+  local auth_env="Environment=DASHBOARD_USER=$DASHBOARD_USER"
+  if [[ -f "$ROOT/secrets/dashboard.env" ]]; then
+    auth_env="EnvironmentFile=/home/user/fleetmon/dashboard/secrets/dashboard.env"
+  elif [[ -n "$DASHBOARD_PASS_HASH" ]]; then
+    auth_env+=$'\n'"Environment=DASHBOARD_PASS_HASH=$DASHBOARD_PASS_HASH"
+  fi
 
   # Create systemd service files (with sudo)
   cat <<SVC | run "$ssh_cmd 'sudo tee /etc/systemd/system/dashboard.service >/dev/null'"
@@ -112,7 +133,8 @@ Wants=network-online.target
 Type=simple
 User=user
 WorkingDirectory=/home/user/fleetmon/dashboard
-Environment=DASHBOARD_TOKEN=$DASHBOARD_TOKEN
+Environment=DASHBOARD_TOKEN=${DASHBOARD_TOKEN:-}
+$auth_env
 ExecStart=/home/user/fleetmon/dashboard/scripts/dashboard_service.py --host 127.0.0.1 --port 8099
 Restart=on-failure
 RestartSec=5
@@ -152,10 +174,32 @@ SVC
   echo "Deployed to $name"
 }
 
-# Generate a dashboard token if not provided
-if [[ -z ${DASHBOARD_TOKEN:-} ]]; then
+if [[ ! "$DASHBOARD_USER" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+  echo "DASHBOARD_USER may only contain letters, digits, dot, dash and underscore" >&2
+  exit 1
+fi
+if [[ -n "$DASHBOARD_PASS_HASH" && "$DASHBOARD_PASS_HASH" != \$2*
+      && ! "$DASHBOARD_PASS_HASH" =~ ^[[:xdigit:]]{64}$ ]]; then
+  echo "DASHBOARD_PASS_HASH must be sha256 hex; use secrets/dashboard.env for bcrypt" >&2
+  exit 1
+fi
+if [[ -n "$DASHBOARD_PASS_HASH" && "$DASHBOARD_PASS_HASH" == \$2*
+      && ! -f "$ROOT/secrets/dashboard.env" ]]; then
+  echo "bcrypt hashes must be supplied in secrets/dashboard.env (shell escaping)" >&2
+  exit 1
+fi
+if [[ -f "$ROOT/secrets/dashboard.env" ]]; then
+  echo "Dashboard password login: enabled via secrets/dashboard.env"
+elif [[ -n "$DASHBOARD_PASS_HASH" ]]; then
+  echo "Dashboard password login: enabled for user $DASHBOARD_USER"
+else
+  echo "Dashboard password login: disabled"
+fi
+
+if [[ -z ${DASHBOARD_TOKEN:-} && -z "$DASHBOARD_PASS_HASH"
+      && ! -f "$ROOT/secrets/dashboard.env" ]]; then
   DASHBOARD_TOKEN=$(openssl rand -hex 32)
-  echo "Generated DASHBOARD_TOKEN: $DASHBOARD_TOKEN"
+  echo "Generated legacy DASHBOARD_TOKEN (stored in the systemd unit)"
   export DASHBOARD_TOKEN
 fi
 
@@ -165,6 +209,8 @@ for name in brave_galaxy quick_forest sleepy_crane warm_brook worker_mgmt; do
 done
 
 echo "=== Deployment complete ==="
-echo "Dashboard token: $DASHBOARD_TOKEN"
-echo "Access via Cloudflare tunnel at https://platform.qzz.io (once tunnel connects)"
-echo "Local preview: ssh to any VM and curl http://127.0.0.1:8099/api/healthz -H 'X-Dashboard-Token: $DASHBOARD_TOKEN'"
+echo "Access via Cloudflare tunnel at https://platform.qzz.io (sign in with the configured username/password)"
+if [[ -n ${DASHBOARD_TOKEN:-} ]]; then
+  echo "Legacy token access is also enabled; retrieve it from the dashboard.service unit on the VM if needed"
+fi
+echo "Local preview: ssh to any VM and curl http://127.0.0.1:8099/api/healthz"

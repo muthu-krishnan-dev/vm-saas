@@ -18,13 +18,14 @@ function fmtTime(iso) { return iso ? iso.replace("T", " ").replace(/Z$/, "") + "
 
 async function api(path) {
   const headers = {};
+  const urlToken = new URLSearchParams(window.location.search).get("token");
+  if (urlToken) sessionStorage.setItem("dashToken", urlToken);
   const token = sessionStorage.getItem("dashToken");
   if (token) headers["X-Dashboard-Token"] = token;
-  const resp = await fetch(path, { headers, cache: "no-store" });
+  const resp = await fetch(path, { headers, cache: "no-store", credentials: "include" });
   if (resp.status === 401) {
-    const entered = prompt("Dashboard token required (server-side DASHBOARD_TOKEN):");
-    if (entered) { sessionStorage.setItem("dashToken", entered); return api(path); }
-    throw new Error("unauthorized — no token provided");
+    window.location.href = "/login.html";
+    throw new Error("unauthorized — sign in required");
   }
   if (!resp.ok) {
     let detail = `HTTP ${resp.status}`;
