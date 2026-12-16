@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fleet Management Dashboard</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark" aria-hidden="true"></div>
+    <div>
+      <h1>Fleet Management</h1>
+      <p class="subtitle">infra-management · read-only · Neon source of truth</p>
+    </div>
+  </div>
+  <div class="topbar-actions">
+    <span id="generated-at" class="muted">not loaded yet</span>
+    <button id="refresh-btn" type="button">Refresh</button>
+    <label class="auto-refresh"><input type="checkbox" id="auto-refresh" checked> auto 60s</label>
+  </div>
+</header>
+
+<div id="error-banner" class="error-banner" hidden>
+  <strong>Could not load dashboard data.</strong>
+  <span id="error-detail"></span>
+  <button id="retry-btn" type="button">Retry</button>
+</div>
+
+<main>
+  <!-- Leader banner -->
+  <section id="leader-banner" class="leader-banner loading" aria-live="polite">
+    <div class="leader-main">
+      <span class="kicker">Current controller</span>
+      <div id="leader-name" class="leader-name">—</div>
+      <div id="leader-detail" class="muted">loading…</div>
+    </div>
+    <div class="leader-stats">
+      <div><span class="kicker">Generation</span><div id="leader-gen" class="leader-gen">—</div></div>
+      <div><span class="kicker">Next handover</span><div id="next-handover" class="leader-gen">—</div><div id="next-handover-in" class="muted"></div></div>
+      <div><span class="kicker">Lease heartbeat</span><div id="lease-renewed" class="leader-gen small">—</div><div id="lease-expires" class="muted"></div></div>
+    </div>
+  </section>
+
+  <!-- Overview counts -->
+  <section>
+    <h2>Overview</h2>
+    <div id="stat-cards" class="stat-grid" aria-live="polite"></div>
+    <p id="awake-note" class="muted"></p>
+    <p id="last-cycle" class="muted"></p>
+  </section>
+
+  <!-- Fleet -->
+  <section>
+    <h2>Fleet <span class="muted section-note">(stale evidence is labelled — age shown for every row)</span></h2>
+    <div id="fleet-wrap" class="table-wrap loading">
+      <table class="fleet-table">
+        <thead><tr>
+          <th>VM</th><th>Tailscale</th><th>Lifecycle</th><th>Health</th><th>Evidence</th>
+          <th>Memory</th><th>Load / Docker</th><th>Last observation</th><th>Role</th>
+        </tr></thead>
+        <tbody id="fleet-body"></tbody>
+      </table>
+    </div>
+    <div id="fleet-cards" class="vm-cards"></div>
+    <p id="fleet-empty" class="empty" hidden>No registered VMs found.</p>
+  </section>
+
+  <!-- Leadership & rotation -->
+  <section>
+    <h2>Leadership &amp; rotation</h2>
+    <div id="rotation-state" class="kv-grid loading"></div>
+    <h3>Leadership timeline</h3>
+    <div id="timeline" class="timeline"></div>
+    <p id="timeline-empty" class="empty" hidden>No leadership transitions recorded yet.</p>
+    <h3>Handover history</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>When (UTC)</th><th>From</th><th>To (selected → actual)</th><th>Outcome</th><th>Generation</th><th>Wake</th></tr></thead>
+        <tbody id="history-body"></tbody>
+      </table>
+    </div>
+    <p id="history-empty" class="empty" hidden>No handovers recorded yet.</p>
+  </section>
+
+  <!-- Monitoring -->
+  <section>
+    <h2>Monitoring</h2>
+    <div class="two-col">
+      <div>
+        <h3>Failures &amp; errors (latest)</h3>
+        <div id="failures"></div>
+        <p id="failures-empty" class="empty" hidden>No failing nodes in latest evidence.</p>
+      </div>
+      <div>
+        <h3>Monitoring gaps (&gt;2h between observations)</h3>
+        <div id="gaps"></div>
+        <p id="gaps-empty" class="empty" hidden>No monitoring gaps in recent observations.</p>
+      </div>
+    </div>
+    <h3>CPU load / memory trends <span class="muted section-note">(only from stored metric samples — no-probe cycles store Tailscale evidence only)</span></h3>
+    <div id="charts" class="chart-grid"></div>
+    <p id="charts-empty" class="empty" hidden>No CPU/memory samples stored in recent observations.</p>
+    <h3>Recent health observations</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Observed (UTC)</th><th>VM</th><th>Health</th><th>SSH</th><th>Runtime</th><th>Failure</th></tr></thead>
+        <tbody id="obs-body"></tbody>
+      </table>
+    </div>
+    <p id="obs-empty" class="empty" hidden>No observations recorded yet.</p>
+    <h3>Recent state events</h3>
+    <div id="events"></div>
+    <p id="events-empty" class="empty" hidden>No health state events recorded yet.</p>
+  </section>
+
+  <!-- Recovery (read-only) -->
+  <section>
+    <h2>Recovery queue <span class="muted section-note">(read-only — no execution controls)</span></h2>
+    <div id="recovery-counts" class="stat-grid compact"></div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Job</th><th>VM</th><th>Status</th><th>Attempts</th><th>Reason</th><th>Last error</th><th>Created (UTC)</th></tr></thead>
+        <tbody id="recovery-body"></tbody>
+      </table>
+    </div>
+    <p id="recovery-empty" class="empty" hidden>Recovery queue is empty.</p>
+  </section>
+</main>
+
+<footer class="footer muted">
+  Visualization only — this dashboard cannot acquire leadership, trigger rotation, wake VMs, or execute recovery.
+  Data: Neon registry / monitoring / control (read-only).
+</footer>
+<script src="app.js"></script>
+</body>
+</html>

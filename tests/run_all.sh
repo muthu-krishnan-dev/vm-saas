@@ -16,6 +16,7 @@ python3 tests/test_activity_agent.py
 python3 tests/test_activity_keeper.py
 python3 tests/test_rotation.py
 python3 tests/test_rotation_driver.py
+python3 tests/test_dashboard.py
 if [ "${INFRA_REGISTRY_INTEGRATION_TEST:-}" = "1" ]; then
   python3 tests/test_infra_registry_integration.py
 else
