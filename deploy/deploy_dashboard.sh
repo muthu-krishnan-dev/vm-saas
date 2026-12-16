@@ -7,6 +7,7 @@ set -euo pipefail
 ROOT="/data/home/infra-management"
 DASHBOARD_DIST="$ROOT/dashboard/dist"
 DEPLOY_ROOT="~/fleetmon/dashboard"
+DEPLOY_ABS="/data/home/fleetmon/dashboard"
 SCRIPTS="dashboard_server.py dashboard_service.py cloudflare_tunnel.py"
 SERVICES="dashboard.service cloudflare-tunnel.service"
 
@@ -117,7 +118,7 @@ deploy_vm() {
 
   local auth_env="Environment=DASHBOARD_USER=$DASHBOARD_USER"
   if [[ -f "$ROOT/secrets/dashboard.env" ]]; then
-    auth_env="EnvironmentFile=/home/user/fleetmon/dashboard/secrets/dashboard.env"
+    auth_env="EnvironmentFile=$DEPLOY_ABS/secrets/dashboard.env"
   elif [[ -n "$DASHBOARD_PASS_HASH" ]]; then
     auth_env+=$'\n'"Environment=DASHBOARD_PASS_HASH=$DASHBOARD_PASS_HASH"
   fi
@@ -132,14 +133,14 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=user
-WorkingDirectory=/home/user/fleetmon/dashboard
+WorkingDirectory=$DEPLOY_ABS
 Environment=DASHBOARD_TOKEN=${DASHBOARD_TOKEN:-}
 $auth_env
-ExecStart=/home/user/fleetmon/dashboard/scripts/dashboard_service.py --host 127.0.0.1 --port 8099
+ExecStart=$DEPLOY_ABS/scripts/dashboard_service.py --host 127.0.0.1 --port 8099
 Restart=on-failure
 RestartSec=5
-StandardOutput=append:/home/user/fleetmon/dashboard/logs/dashboard-service.log
-StandardError=append:/home/user/fleetmon/dashboard/logs/dashboard-service.log
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
@@ -154,12 +155,12 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=user
-WorkingDirectory=/home/user/fleetmon/dashboard
-ExecStart=/home/user/fleetmon/dashboard/scripts/cloudflare_tunnel.py --token ${CF_TOKEN:-} --poll-seconds 30
+WorkingDirectory=$DEPLOY_ABS
+ExecStart=$DEPLOY_ABS/scripts/cloudflare_tunnel.py --token ${CF_TOKEN:-} --poll-seconds 30
 Restart=on-failure
 RestartSec=5
-StandardOutput=append:/home/user/fleetmon/dashboard/logs/cloudflare-tunnel.log
-StandardError=append:/home/user/fleetmon/dashboard/logs/cloudflare-tunnel.log
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
