@@ -703,10 +703,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def _authorized(self) -> bool:
         if not self.token:
             return True
+        # Check header (Bearer or X-Dashboard-Token)
         presented = self.headers.get("X-Dashboard-Token") or ""
         auth = self.headers.get("Authorization") or ""
         if auth.lower().startswith("bearer "):
             presented = auth[7:].strip()
+        # Also allow token via query param ?token=... for tunnel access
+        if not presented:
+            parsed = urlparse(self.path)
+            query = parse_qs(parsed.query)
+            presented = query.get("token", [""])[0]
         return hmac.compare_digest(presented, self.token)
 
     def _guarded(self, fn, status_ok: int = 200) -> None:

@@ -65,7 +65,10 @@ const API = {
   token: null,
   async request(path) {
     const headers = { "Cache-Control": "no-store" };
-    if (this.token) headers["X-Dashboard-Token"] = this.token;
+    // Prefer stored token, then URL query param ?token=
+    const urlToken = new URLSearchParams(window.location.search).get("token");
+    const token = this.token || urlToken;
+    if (token) headers["X-Dashboard-Token"] = token;
     const resp = await fetch(path, { headers });
     if (resp.status === 401) {
       const entered = prompt("Dashboard token required:");
