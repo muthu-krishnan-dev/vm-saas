@@ -106,6 +106,7 @@ deploy_vm() {
   for s in $SCRIPTS; do
     run "$scp_cmd $ROOT/scripts/$s $user@$host:$DEPLOY_ROOT/scripts/"
   done
+  run "$ssh_cmd 'chmod +x $DEPLOY_ROOT/scripts/dashboard_server.py $DEPLOY_ROOT/scripts/dashboard_service.py $DEPLOY_ROOT/scripts/cloudflare_tunnel.py'"
 
   # Copy secrets (neon envs + SSH key + known_hosts)
   for secret in neon-registry.env neon-monitoring.env neon-lease.env; do
