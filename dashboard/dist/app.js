@@ -1,14 +1,14 @@
 "use strict";
-/* Fleet Management Dashboard — Enhanced JS with Themes, Expandable Details, Modern UX */
+/* Fleet Management Dashboard -- Enhanced JS with Themes, Expandable Details, Modern UX */
 
 // ── Utilities ──────────────────────────────────────────────────────────
 const $ = (id) => document.getElementById(id);
 const $$ = (sel, root = document) => root.querySelectorAll(sel);
-const esc = (s) => String(s ?? "—").replace(/[&<>"']/g, c => ({
+const esc = (s) => String(s ?? "--").replace(/[&<>"']/g, c => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const fmtTime = (iso) => iso ? iso.replace("T", " ").replace(/Z$/, "") + "Z" : "—";
+const fmtTime = (iso) => iso ? iso.replace("T", " ").replace(/Z$/, "") + "Z" : "--";
 const relTime = (iso) => {
-  if (!iso) return "—";
+  if (!iso) return "--";
   const t = Date.parse(iso);
   if (Number.isNaN(t)) return esc(iso);
   const secs = Math.max(0, Math.floor((Date.now() - t) / 1000));
@@ -18,7 +18,7 @@ const relTime = (iso) => {
   return `${Math.floor(secs / 86400)}d ago`;
 };
 const chip = (text, cls) => `<span class="chip ${esc(cls || text)}">${esc(text)}</span>`;
-const meter = (pct, cls = "") => pct == null ? '<span class="muted">—</span>'
+const meter = (pct, cls = "") => pct == null ? '<span class="muted">--</span>'
   : `<div class="meter ${esc(cls)}"><i style="width:${Math.min(100, Math.max(0, pct))}%"></i></div>${pct}%`;
 
 // ── Theme System ───────────────────────────────────────────────────────
@@ -71,6 +71,8 @@ const API = {
       url.searchParams.delete("token");
       window.history.replaceState(null, "", url);
     }
+    // Only use token from sessionStorage if we don't have a session cookie
+    // (cookie auth is handled via credentials: "include")
     this.token = sessionStorage.getItem("dashToken") || null;
   },
   async request(path, options = {}) {
@@ -78,7 +80,10 @@ const API = {
     if (options.body && !(options.body instanceof FormData)) {
       headers["Content-Type"] = "application/json";
     }
-    if (this.token) headers["X-Dashboard-Token"] = this.token;
+    // Only add X-Dashboard-Token if we have a token AND no session cookie
+    // Cookie auth is handled via credentials: "include"
+    const hasSessionCookie = document.cookie.includes("fleet_dashboard_session=");
+    if (this.token && !hasSessionCookie) headers["X-Dashboard-Token"] = this.token;
     const resp = await fetch(path, { ...options, headers, credentials: "include" });
     if (resp.status === 401 && path !== "/api/login"
         && !window.location.pathname.includes("login")) {
@@ -97,7 +102,7 @@ const API = {
   post: (path, body) => this.request(path, { method: "POST", body: JSON.stringify(body) }),
   login: (username, password) => this.post("/api/login", { username, password }),
   logout: () => this.post("/api/logout", {}),
-  checkAuth: () => this.get("/api/auth/status"),
+  checkAuth: () => this.get("/api/healthz"),
   overview: () => this.request("/api/overview"),
   nodes: () => this.request("/api/nodes"),
   leadership: (limit = 50) => this.request(`/api/leadership?limit=${limit}`),
@@ -164,7 +169,7 @@ const Render = {
     return parts.length ? esc(parts.join(" · ")) : '<span class="muted">not collected</span>';
   },
   tsCell(v) {
-    if (!v.tailscale_ip) return '<span class="muted">—</span>';
+    if (!v.tailscale_ip) return '<span class="muted">--</span>';
     return `<div class="vm-tailscale"><span class="ts-ip">${esc(v.tailscale_ip)}</span><span class="ts-status ${v.tailscale_online ? "online" : "offline"}">${v.tailscale_online ? "online" : "offline"}</span></div>`;
   },
   fleetRow(v) {
@@ -177,7 +182,7 @@ const Render = {
         <div class="vm-id">${esc(v.instabox_name || "")}</div>
       </td>
       <td>${this.tsCell(v)}</td>
-      <td>${esc(v.lifecycle_state || "—")}</td>
+      <td>${esc(v.lifecycle_state || "--")}</td>
       <td>${v.health_state ? chip(v.health_state) : '<span class="muted">no data</span>'}${v.failure_category ? `<div class="muted">${esc(v.failure_category)}</div>` : ""}</td>
       <td>${this.evidenceCell(v)}</td>
       <td>${this.memCell(v)}</td>
@@ -192,8 +197,8 @@ const Render = {
       <div class="vm-card-header"><h4>${esc(v.display_name || v.node_id)} ${role}</h4></div>
       <div class="vm-meta">
         <div class="meta-row"><span class="meta-label">Node ID</span><span class="meta-value">${esc(v.node_id)}</span></div>
-        <div class="meta-row"><span class="meta-label">Instabox</span><span class="meta-value">${esc(v.instabox_name || "—")}</span></div>
-        <div class="meta-row"><span class="meta-label">Lifecycle</span><span class="meta-value">${esc(v.lifecycle_state || "—")}</span></div>
+        <div class="meta-row"><span class="meta-label">Instabox</span><span class="meta-value">${esc(v.instabox_name || "--")}</span></div>
+        <div class="meta-row"><span class="meta-label">Lifecycle</span><span class="meta-value">${esc(v.lifecycle_state || "--")}</span></div>
         <div class="meta-row"><span class="meta-label">Health</span><span class="meta-value">${v.health_state ? chip(v.health_state) : "no data"}</span></div>
         <div class="meta-row"><span class="meta-label">Evidence</span><span class="meta-value">${this.evidenceCell(v)}</span></div>
         <div class="meta-row"><span class="meta-label">Tailscale</span><span class="meta-value">${this.tsCell(v)}</span></div>
@@ -220,18 +225,18 @@ const Render = {
     $("#stat-cards").innerHTML = cards.map(([label, value, cls]) =>
       `<div class="stat-card ${cls}"><div class="value">${esc(value ?? 0)}</div><div class="label">${esc(label)}</div></div>`).join("");
 
-    $("#awake-note").innerHTML = `Awake now: <strong>${c.awake_total_fresh ?? 0}</strong> fresh-available — ${c.awake_verified ?? 0} verified (SSH/local), ${c.awake_inferred ?? 0} inferred (passive Tailscale). Stale rows excluded from verified.`;
+    $("#awake-note").innerHTML = `Awake now: <strong>${c.awake_total_fresh ?? 0}</strong> fresh-available -- ${c.awake_verified ?? 0} verified (SSH/local), ${c.awake_inferred ?? 0} inferred (passive Tailscale). Stale rows excluded from verified.`;
     $("#last-cycle").textContent = data.last_successful_cycle_at ? `Last successful monitoring cycle: ${fmtTime(data.last_successful_cycle_at)} (${relTime(data.last_successful_cycle_at)})` : "Last successful monitoring cycle: no observations stored yet.";
-    $("#next-rotation").textContent = rot.next_handover_at ? `${fmtTime(rot.next_handover_at)} (${relTime(rot.next_handover_at).replace("ago", "from now")})` : "—";
+    $("#next-rotation").textContent = rot.next_handover_at ? `${fmtTime(rot.next_handover_at)} (${relTime(rot.next_handover_at).replace("ago", "from now")})` : "--";
 
     // Leader banner
     const active = leader.active;
     $("#leader-display").textContent = active ? (leader.node_id || leader.holder || "unknown") : "No active leader";
-    $("#leader-detail").textContent = active ? `host ${leader.holder || "—"}` : "lease expired or absent — failover pending";
-    $("#leader-gen-main").textContent = leader.generation ?? "—";
-    $("#lease-expires").textContent = leader.expires_at ? `${fmtTime(leader.expires_at)} (${relTime(leader.expires_at).replace("ago", "from now")})` : "—";
-    $("#lease-renewed").textContent = leader.lease_renewed_at ? `${fmtTime(leader.lease_renewed_at)} (${relTime(leader.lease_renewed_at)})` : "—";
-    $("#next-handover-main").textContent = rot.next_handover_at ? `${fmtTime(rot.next_handover_at)} (${relTime(rot.next_handover_at).replace("ago", "from now")})` : "—";
+    $("#leader-detail").textContent = active ? `host ${leader.holder || "--"}` : "lease expired or absent -- failover pending";
+    $("#leader-gen-main").textContent = leader.generation ?? "--";
+    $("#lease-expires").textContent = leader.expires_at ? `${fmtTime(leader.expires_at)} (${relTime(leader.expires_at).replace("ago", "from now")})` : "--";
+    $("#lease-renewed").textContent = leader.lease_renewed_at ? `${fmtTime(leader.lease_renewed_at)} (${relTime(leader.lease_renewed_at)})` : "--";
+    $("#next-handover-main").textContent = rot.next_handover_at ? `${fmtTime(rot.next_handover_at)} (${relTime(rot.next_handover_at).replace("ago", "from now")})` : "--";
 
     // Rotation state
     const kv = [
@@ -241,7 +246,7 @@ const Render = {
       ["Wake Policy", rot.wake_policy], ["Updated", rot.updated_at ? fmtTime(rot.updated_at) : null]
     ];
     $("#rotation-state").innerHTML = kv.map(([k, v]) =>
-      `<div class="kv"><div class="kicker">${esc(k)}</div><div class="v">${esc(v ?? "—")}</div></div>`).join("");
+      `<div class="kv"><div class="kicker">${esc(k)}</div><div class="v">${esc(v ?? "--")}</div></div>`).join("");
   },
   fleet(data) {
     const nodes = data.nodes || [];
@@ -298,7 +303,7 @@ const Render = {
     $("#failures-empty").hidden = failures.length > 0;
     $("#failures").innerHTML = failures.map(f => `<div class="fail-item">
       <strong>${esc(f.node_id)}</strong> ${chip(f.health_state || "UNKNOWN")}
-      <div class="muted">${esc(f.failure_category || "")} ${esc(f.failure_detail || "")} · obs ${f.observed_at ? fmtTime(f.observed_at) : "—"}${f.stale ? " · STALE" : ""}</div>
+      <div class="muted">${esc(f.failure_category || "")} ${esc(f.failure_detail || "")} · obs ${f.observed_at ? fmtTime(f.observed_at) : "--"}${f.stale ? " · STALE" : ""}</div>
     </div>`).join("");
 
     const gapsAll = Object.entries(data.monitoring_gaps || {}).flatMap(([node, gs]) => gs.map(g => ({ node, ...g })));
@@ -322,13 +327,13 @@ const Render = {
     $("#obs-empty").hidden = obs.length > 0;
     $("#obs-body").innerHTML = obs.slice(0, 30).map(o => `<tr>
       <td>${fmtTime(o.observed_at)}</td><td>${esc(o.node_id)}</td>
-      <td>${o.health_state ? chip(o.health_state) : "—"}</td><td>${esc(o.ssh_state || "—")}</td>
-      <td>${esc(o.runtime_state || "—")}</td><td>${esc(o.failure_category || "")}</td></tr>`).join("");
+      <td>${o.health_state ? chip(o.health_state) : "--"}</td><td>${esc(o.ssh_state || "--")}</td>
+      <td>${esc(o.runtime_state || "--")}</td><td>${esc(o.failure_category || "")}</td></tr>`).join("");
 
     const events = data.events || [];
     $("#events-empty").hidden = events.length > 0;
     $("#events").innerHTML = events.slice(0, 12).map(e => `<div class="event-item">
-      <strong>${esc(e.node_id)}</strong> ${esc(e.previous_health || "—")} → ${esc(e.new_health)}
+      <strong>${esc(e.node_id)}</strong> ${esc(e.previous_health || "--")} → ${esc(e.new_health)}
       <span class="muted">· ${fmtTime(e.occurred_at)} ${esc(e.failure_category || "")}</span></div>`).join("");
   },
   recovery(data) {
