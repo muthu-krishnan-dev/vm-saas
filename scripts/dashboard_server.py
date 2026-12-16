@@ -40,7 +40,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
-DASHBOARD_DIR = ROOT / "dashboard"
+DASHBOARD_DIR = ROOT / "dashboard" / "dist"
 
 STALE_AFTER_SECONDS = 900  # mirrors MonitorConfig.stale_after default
 MAX_LIMIT = 200

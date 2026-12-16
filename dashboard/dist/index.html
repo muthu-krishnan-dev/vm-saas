@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="en" data-theme="system">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Fleet Management Dashboard - infra-management">
+<title>Fleet Management Dashboard</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap" media="print" onload="this.media='all'">
+<noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap"></noscript>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="app">
+  <header class="topbar" role="banner">
+    <div class="topbar-left">
+      <button class="icon-btn" id="sidebar-toggle" aria-label="Toggle navigation" aria-expanded="false">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="18" x2="21" y2="18"></line></svg>
+      </button>
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true"></div>
+        <div class="brand-text">
+          <h1>Fleet Management</h1>
+          <p class="subtitle">infra-management · read-only · Neon source of truth</p>
+        </div>
+      </div>
+    </div>
+    <div class="topbar-center">
+      <div class="leader-indicator" id="leader-indicator">
+        <span class="leader-dot" aria-hidden="true"></span>
+        <span class="leader-label">Current: <strong id="leader-name">—</strong></span>
+        <span class="leader-gen" id="leader-gen">gen —</span>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <div class="status-pill" id="connection-status" aria-live="polite">
+        <span class="pill-dot"></span>
+        <span>Connected</span>
+      </div>
+      <div class="theme-toggle" id="theme-toggle" role="button" aria-label="Cycle theme" tabindex="0">
+        <svg class="icon-sun" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="5"></circle><line x1="12" y1="1" x2="12" y2="3"></line><line x1="12" y1="21" x2="12" y2="23"></line><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line><line x1="1" y1="12" x2="3" y2="12"></line><line x1="21" y1="12" x2="23" y2="12"></line><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line></svg>
+        <svg class="icon-moon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>
+        <svg class="icon-system" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"></rect><path d="M8 21h8M12 17v4"></path></svg>
+      </div>
+      <div class="user-menu" id="user-menu">
+        <button class="icon-btn" id="user-btn" aria-label="User menu" aria-expanded="false" aria-haspopup="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="8" r="4"></circle><path d="M12 14c-5 0-8 3-8 6v2h16v-2c0-3-3-6-8-6z"></path></svg>
+        </button>
+        <div class="dropdown" id="user-dropdown" role="menu" hidden>
+          <div class="dropdown-header">Signed in as <strong>dashboard</strong></div>
+          <div class="dropdown-divider"></div>
+          <button class="dropdown-item" role="menuitem" data-action="refresh">Refresh data</button>
+          <button class="dropdown-item" role="menuitem" data-action="toggle-auto">Toggle auto-refresh</button>
+          <div class="dropdown-divider"></div>
+          <button class="dropdown-item danger" role="menuitem" data-action="logout">Clear token</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <aside class="sidebar" id="sidebar" role="navigation" aria-label="Main navigation">
+    <nav class="sidebar-nav">
+      <a href="#overview" class="nav-item active" data-section="overview">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"></rect><rect x="14" y="3" width="7" height="7" rx="1"></rect><rect x="3" y="14" width="7" height="7" rx="1"></rect><rect x="14" y="14" width="7" height="7" rx="1"></rect></svg>
+        <span>Overview</span>
+      </a>
+      <a href="#fleet" class="nav-item" data-section="fleet">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"></rect><path d="M8 21h8M12 17v4"></path></svg>
+        <span>Fleet</span>
+        <span class="nav-badge" id="fleet-badge"></span>
+      </a>
+      <a href="#leadership" class="nav-item" data-section="leadership">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 2L2 7l10 5 10-5-10-5z"></path><path d="M2 17l10 5 10-5"></path><path d="M2 12l10 5 10-5"></path></svg>
+        <span>Leadership</span>
+      </a>
+      <a href="#monitoring" class="nav-item" data-section="monitoring">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 20V10"></path><path d="M18 20V4"></path><path d="M6 20v-6"></path></svg>
+        <span>Monitoring</span>
+      </a>
+      <a href="#recovery" class="nav-item" data-section="recovery">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12a9 9 0 0 1-9 9c-2.52 0-4.93-.87-6.74-2.3"></path><path d="M21 3a9 9 0 0 1-9 9"></path><path d="M3 12a9 9 0 0 1 9-9"></path><path d="M12 3v9"></path><path d="M12 12h9"></path></svg>
+        <span>Recovery</span>
+        <span class="nav-badge" id="recovery-badge"></span>
+      </a>
+      <a href="#settings" class="nav-item" data-section="settings">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
+        <span>Settings</span>
+      </a>
+    </nav>
+    <div class="sidebar-footer">
+      <div class="version-info">
+        <span class="muted">v1.0.0</span>
+        <span class="muted" id="build-time"></span>
+      </div>
+    </div>
+  </aside>
+
+  <main class="main-content" id="main-content" role="main">
+    <div id="error-banner" class="error-banner" hidden role="alert">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
+      <div>
+        <strong>Failed to load dashboard data</strong>
+        <span id="error-detail"></span>
+      </div>
+      <button id="retry-btn" class="btn btn-sm">Retry</button>
+    </div>
+
+    <div class="toast-container" id="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+    <section id="section-overview" class="content-section active" aria-labelledby="overview-heading">
+      <header class="section-header">
+        <h2 id="overview-heading">Overview</h2>
+        <div class="section-actions">
+          <button class="btn btn-ghost btn-sm" id="overview-refresh" aria-label="Refresh overview">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M23 4v6h-6"></path><path d="M1 20v-6h6"></path><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
+            Refresh
+          </button>
+        </div>
+      </header>
+      <div class="stats-grid" id="stat-cards" role="region" aria-label="Fleet statistics"></div>
+      <div class="info-row">
+        <div class="info-card">
+          <h3>Awake VMs</h3>
+          <p id="awake-note" class="muted"></p>
+        </div>
+        <div class="info-card">
+          <h3>Last Monitoring Cycle</h3>
+          <p id="last-cycle" class="muted"></p>
+        </div>
+        <div class="info-card">
+          <h3>Next Rotation</h3>
+          <p id="next-rotation" class="muted"></p>
+        </div>
+      </div>
+    </section>
+
+    <section id="section-fleet" class="content-section" aria-labelledby="fleet-heading" hidden>
+      <header class="section-header">
+        <h2 id="fleet-heading">Fleet</h2>
+        <div class="section-actions">
+          <div class="view-toggle" role="group" aria-label="View mode">
+            <button class="view-btn active" data-view="table" aria-pressed="true" title="Table view">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"></rect><rect x="14" y="3" width="7" height="7" rx="1"></rect><rect x="3" y="14" width="7" height="7" rx="1"></rect><rect x="14" y="14" width="7" height="7" rx="1"></rect></svg>
+            </button>
+            <button class="view-btn" data-view="cards" aria-pressed="false" title="Card view">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"></rect><line x1="6" y1="8" x2="18" y2="8"></line></svg>
+            </button>
+          </div>
+          <button class="btn btn-ghost btn-sm" id="fleet-refresh" aria-label="Refresh fleet">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M23 4v6h-6"></path><path d="M1 20v-6h6"></path><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
+          </button>
+        </div>
+      </header>
+      <div class="table-wrap" id="fleet-table-wrap">
+        <table class="fleet-table" id="fleet-table">
+          <thead>
+            <tr>
+              <th scope="col">VM</th>
+              <th scope="col">Tailscale</th>
+              <th scope="col">Lifecycle</th>
+              <th scope="col">Health</th>
+              <th scope="col">Evidence</th>
+              <th scope="col">Memory</th>
+              <th scope="col">Load / Docker</th>
+              <th scope="col">Last Observation</th>
+              <th scope="col">Role</th>
+            </tr>
+          </thead>
+          <tbody id="fleet-body"></tbody>
+        </table>
+      </div>
+      <div id="fleet-cards" class="vm-cards" hidden></div>
+      <p id="fleet-empty" class="empty-state" hidden>
+        <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"></rect><path d="M8 21h8M12 17v4"></path></svg>
+        <h3>No registered VMs</h3>
+        <p>No fleet nodes found in the registry.</p>
+      </p>
+    </section>
+
+    <section id="section-leadership" class="content-section" aria-labelledby="leadership-heading" hidden>
+      <header class="section-header">
+        <h2 id="leadership-heading">Leadership & Rotation</h2>
+        <button class="btn btn-ghost btn-sm" id="leadership-refresh" aria-label="Refresh leadership">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M23 4v6h-6"></path><path d="M1 20v-6h6"></path><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
+        </button>
+      </header>
+      <div class="leadership-banner" id="leadership-banner">
+        <div class="leader-main">
+          <div class="leader-avatar" id="leader-avatar" aria-hidden="true"></div>
+          <div>
+            <p class="kicker">Current Controller</p>
+            <h3 id="leader-display">—</h3>
+            <p class="muted" id="leader-detail">loading…</p>
+          </div>
+        </div>
+        <div class="leader-metrics">
+          <div class="metric"><span class="kicker">Generation</span><strong id="leader-gen-main">—</strong></div>
+          <div class="metric"><span class="kicker">Lease Expires</span><strong id="lease-expires">—</strong></div>
+          <div class="metric"><span class="kicker">Last Heartbeat</span><strong id="lease-renewed">—</strong></div>
+          <div class="metric"><span class="kicker">Next Handover</span><strong id="next-handover-main">—</strong></div>
+        </div>
+      </div>
+      <div class="kv-grid" id="rotation-state" role="region" aria-label="Rotation state"></div>
+      <div class="section-block">
+        <h3>Leadership Timeline</h3>
+        <div class="timeline-container" id="timeline" role="img" aria-label="Leadership timeline"></div>
+        <p id="timeline-empty" class="empty-state" hidden>
+          <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
+          <h3>No leadership history</h3>
+          <p>No leadership transitions recorded yet.</p>
+        </p>
+      </div>
+      <div class="section-block">
+        <h3>Handover History</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>When (UTC)</th><th>From</th><th>To (selected → actual)</th><th>Outcome</th><th>Generation</th><th>Wake</th></tr></thead>
+            <tbody id="history-body"></tbody>
+          </table>
+        </div>
+        <p id="history-empty" class="empty-state" hidden>
+          <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
+          <h3>No handovers recorded</h3>
+          <p>No leadership handovers found.</p>
+        </p>
+      </div>
+    </section>
+
+    <section id="section-monitoring" class="content-section" aria-labelledby="monitoring-heading" hidden>
+      <header class="section-header">
+        <h2 id="monitoring-heading">Monitoring</h2>
+        <button class="btn btn-ghost btn-sm" id="monitoring-refresh" aria-label="Refresh monitoring">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M23 4v6h-6"></path><path d="M1 20v-6h6"></path><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
+        </button>
+      </header>
+      <div class="two-col">
+        <div class="section-block">
+          <h3>Failures &amp; Errors (Latest)</h3>
+          <div id="failures"></div>
+          <p id="failures-empty" class="empty-state" hidden>
+            <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path><polyline points="22 4 12 14.01 9 11.01"></polyline></svg>
+            <h3>No failing nodes</h3>
+            <p>All nodes report healthy in latest evidence.</p>
+          </p>
+        </div>
+        <div class="section-block">
+          <h3>Monitoring Gaps (&gt;2h between observations)</h3>
+          <div id="gaps"></div>
+          <p id="gaps-empty" class="empty-state" hidden>
+            <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
+            <h3>No monitoring gaps</h3>
+            <p>Observations are continuous within the 2h threshold.</p>
+          </p>
+        </div>
+      </div>
+      <div class="section-block">
+        <h3>CPU Load / Memory Trends <span class="section-note">(only from stored metric samples — no-probe cycles store Tailscale evidence only)</span></h3>
+        <div class="chart-grid" id="charts"></div>
+        <p id="charts-empty" class="empty-state" hidden>
+          <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M18 20V10"></path><path d="M12 20V4"></path><path d="M6 20v-6"></path></svg>
+          <h3>No metric samples</h3>
+          <p>CPU/memory trends are plotted only from metric keys actually stored in observations.</p>
+        </p>
+      </div>
+      <div class="section-block">
+        <h3>Recent Health Observations</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Observed (UTC)</th><th>VM</th><th>Health</th><th>SSH</th><th>Runtime</th><th>Failure</th></tr></thead>
+            <tbody id="obs-body"></tbody>
+          </table>
+        </div>
+        <p id="obs-empty" class="empty-state" hidden>
+          <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M18 20V10"></path><path d="M12 20V4"></path><path d="M6 20v-6"></path></svg>
+          <h3>No observations</h3>
+          <p>No health observations recorded yet.</p>
+        </p>
+      </div>
+      <div class="section-block">
+        <h3>Recent State Events</h3>
+        <div id="events"></div>
+        <p id="events-empty" class="empty-state" hidden>
+          <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
+          <h3>No state events</h3>
+          <p>No health state transitions recorded yet.</p>
+        </p>
+      </div>
+    </section>
+
+    <section id="section-recovery" class="content-section" aria-labelledby="recovery-heading" hidden>
+      <header class="section-header">
+        <h2 id="recovery-heading">Recovery Queue</h2>
+        <span class="section-note">Read-only — no execution controls</span>
+      </header>
+      <div class="stat-grid compact" id="recovery-counts" role="region" aria-label="Recovery job counts"></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Job</th><th>VM</th><th>Status</th><th>Attempts</th><th>Reason</th><th>Last Error</th><th>Created (UTC)</th></tr></thead>
+          <tbody id="recovery-body"></tbody>
+        </table>
+      </div>
+      <p id="recovery-empty" class="empty-state" hidden>
+        <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M21 12a9 9 0 0 1-9 9c-2.52 0-4.93-.87-6.74-2.3"></path><path d="M21 3a9 9 0 0 1-9 9"></path><path d="M3 12a9 9 0 0 1 9-9"></path><path d="M12 3v9"></path><path d="M12 12h9"></path></svg>
+        <h3>Recovery queue empty</h3>
+        <p>No recovery jobs in any state.</p>
+      </p>
+    </section>
+
+    <section id="section-settings" class="content-section" aria-labelledby="settings-heading" hidden>
+      <header class="section-header">
+        <h2 id="settings-heading">Settings</h2>
+      </header>
+      <div class="settings-grid">
+        <div class="settings-card">
+          <h3>Appearance</h3>
+          <div class="setting-row">
+            <label for="theme-select">Theme</label>
+            <select id="theme-select" aria-label="Select theme">
+              <option value="system">System</option>
+              <option value="dark">Dark</option>
+              <option value="light">Light</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <label for="compact-mode">Compact mode</label>
+            <input type="checkbox" id="compact-mode" role="switch">
+          </div>
+          <div class="setting-row">
+            <label for="auto-refresh">Auto-refresh (60s)</label>
+            <input type="checkbox" id="auto-refresh" checked role="switch">
+          </div>
+          <div class="setting-row">
+            <label for="animations">Animations</label>
+            <input type="checkbox" id="animations" checked role="switch">
+          </div>
+        </div>
+        <div class="settings-card">
+          <h3>Data & Display</h3>
+          <div class="setting-row">
+            <label for="stale-threshold">Stale threshold (seconds)</label>
+            <input type="number" id="stale-threshold" value="900" min="60" max="3600" step="60">
+          </div>
+          <div class="setting-row">
+            <label for="default-limit">Default page limit</label>
+            <input type="number" id="default-limit" value="50" min="10" max="200" step="10">
+          </div>
+          <div class="setting-row">
+            <label for="chart-points">Max chart points</label>
+            <input type="number" id="chart-points" value="100" min="20" max="500" step="20">
+          </div>
+        </div>
+        <div class="settings-card">
+          <h3>About</h3>
+          <div class="about-info">
+            <p><strong>Fleet Management Dashboard</strong> v1.0.0</p>
+            <p class="muted">Read-only visualization layer for infra-management</p>
+            <p class="muted">Data source: Neon (registry, monitoring, control)</p>
+            <p class="muted">Architecture: Primary-only rotation with passive Tailscale monitoring</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer" role="contentinfo">
+    <p class="muted">Visualization only — this dashboard cannot acquire leadership, trigger rotation, wake VMs, or execute recovery.</p>
+    <p class="muted">Data: Neon registry / monitoring / control (read-only) · <span id="footer-generated"></span></p>
+  </footer>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
