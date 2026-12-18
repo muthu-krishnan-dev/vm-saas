@@ -5,7 +5,9 @@ frontend state wiring. No database, no VM contact."""
 import datetime as dt
 import hashlib
 import json
+import os
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.error
@@ -393,6 +395,27 @@ class HttpTests(unittest.TestCase):
         status, _ = self._request("/../secrets/neon-lease.env")
         self.assertEqual(status, 404)
 
+    def test_next_export_static_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "overview").mkdir()
+            (root / "overview" / "index.html").write_text("Next Overview", encoding="utf-8")
+            (root / "_next" / "static" / "chunks").mkdir(parents=True)
+            (root / "_next" / "static" / "chunks" / "app.js").write_text(
+                "console.log(1)", encoding="utf-8")
+            old = dash.DashboardHandler.static_dir
+            dash.DashboardHandler.static_dir = root
+            try:
+                for path in ("/overview", "/overview/"):
+                    status, body = self._request(path)
+                    self.assertEqual(status, 200, path)
+                    self.assertIn("Next Overview", body)
+                status, body = self._request("/_next/static/chunks/app.js")
+                self.assertEqual(status, 200)
+                self.assertEqual(body, "console.log(1)")
+            finally:
+                dash.DashboardHandler.static_dir = old
+
 
 class LoginHttpTests(unittest.TestCase):
     USER = "admin"
@@ -400,10 +423,10 @@ class LoginHttpTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.old_user = dash.DASHBOARD_USER
-        cls.old_hash = dash.DASHBOARD_PASS_HASH
-        dash.DASHBOARD_USER = cls.USER
-        dash.DASHBOARD_PASS_HASH = hashlib.sha256(cls.PASSWORD.encode()).hexdigest()
+        cls.old_user = os.environ.get("DASHBOARD_USER")
+        cls.old_hash = os.environ.get("DASHBOARD_PASS_HASH")
+        os.environ["DASHBOARD_USER"] = cls.USER
+        os.environ["DASHBOARD_PASS_HASH"] = hashlib.sha256(cls.PASSWORD.encode()).hexdigest()
         cls.provider = FakeProvider()
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), dash.DashboardHandler)
         cls.port = cls.server.server_address[1]
@@ -420,8 +443,14 @@ class LoginHttpTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.server.shutdown()
         cls.server.server_close()
-        dash.DASHBOARD_USER = cls.old_user
-        dash.DASHBOARD_PASS_HASH = cls.old_hash
+        if cls.old_user is not None:
+            os.environ["DASHBOARD_USER"] = cls.old_user
+        else:
+            os.environ.pop("DASHBOARD_USER", None)
+        if cls.old_hash is not None:
+            os.environ["DASHBOARD_PASS_HASH"] = cls.old_hash
+        else:
+            os.environ.pop("DASHBOARD_PASS_HASH", None)
         dash.DashboardHandler.token = None
         dash.DashboardHandler.login_enabled = False
 
@@ -502,14 +531,14 @@ class FrontendWiringTests(unittest.TestCase):
         js = (ROOT / "dashboard" / "dist" / "app.js").read_text(encoding="utf-8")
         html = (ROOT / "dashboard" / "dist" / "index.html").read_text(encoding="utf-8")
         login = (ROOT / "dashboard" / "dist" / "login.html").read_text(encoding="utf-8")
-        self.assertIn("/api/auth/status", js)
+        self.assertIn("/api/healthz", js)
         self.assertIn("/api/login", js)
         self.assertIn('credentials: "include"', js)
         self.assertIn('data-action="logout"', html)
         self.assertIn("Sign out", html)
-        self.assertIn("/api/auth/status", login)
+        self.assertIn("/api/healthz", login)
         self.assertIn("/api/login", login)
-        self.assertNotIn("/api/healthz", login)
+        self.assertNotIn("/api/auth/status", login)
         self.assertIn('$$("#stale-threshold, #default-limit, #chart-points").forEach', js)
 
     def test_js_syntax(self):

@@ -37,6 +37,7 @@ import datetime as dt
 import hashlib
 import hmac
 import json
+import mimetypes
 import os
 import secrets
 import subprocess
@@ -68,16 +69,16 @@ DASHBOARD_PASS_HASH = ""
 
 
 def login_enabled() -> bool:
-    return bool(DASHBOARD_USER and DASHBOARD_PASS_HASH)
+    return bool(os.environ.get("DASHBOARD_USER") and os.environ.get("DASHBOARD_PASS_HASH"))
 
 
 def username_matches(username: str) -> bool:
-    return hmac.compare_digest(username, DASHBOARD_USER)
+    return hmac.compare_digest(username, os.environ.get("DASHBOARD_USER", "admin"))
 
 
 def verify_password(password: str) -> bool:
     """Verify against a bcrypt hash or a sha256 hex digest."""
-    stored = DASHBOARD_PASS_HASH.strip()
+    stored = os.environ.get("DASHBOARD_PASS_HASH", "").strip()
     if not stored:
         return False
     if stored.startswith("$2"):
@@ -777,16 +778,45 @@ def _public_metrics(metrics: dict) -> dict:
 # HTTP layer (stdlib only; GET-only API — writes are structurally impossible)
 # --------------------------------------------------------------------------
 
-STATIC_FILES = {"index.html": "text/html; charset=utf-8",
-                "login.html": "text/html; charset=utf-8",
-                "app.css": "text/css; charset=utf-8",
-                "app.js": "text/javascript; charset=utf-8"}
+STATIC_SUFFIXES = {".html", ".css", ".js", ".json", ".txt", ".map",
+                   ".svg", ".png", ".jpg", ".jpeg", ".gif", ".ico",
+                   ".woff", ".woff2", ".ttf"}
+STATIC_CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".map": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".ico": "image/x-icon",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".ttf": "font/ttf",
+}
+
+
+def static_content_type(path: Path) -> str:
+    suffix = path.suffix.lower()
+    if suffix in STATIC_CONTENT_TYPES:
+        return STATIC_CONTENT_TYPES[suffix]
+    content_type, _ = mimetypes.guess_type(path.name)
+    if content_type:
+        if content_type.startswith("text/") and "charset=" not in content_type:
+            return f"{content_type}; charset=utf-8"
+        return content_type
+    return "application/octet-stream"
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
     service: DashboardService = None  # type: ignore[assignment]
     token: str | None = None
     login_enabled: bool = False
+    static_dir: Path = DASHBOARD_DIR
     server_version = "FleetDashboard/1.0"
 
     def log_message(self, fmt, *args):  # keep stdout clean; log to stderr
@@ -888,20 +918,35 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "database unavailable"}, status=503)
 
     def _static(self, path: str) -> None:
-        aliases = {"/": "index.html", "": "index.html", "/login": "login.html"}
-        name = aliases.get(path, path.lstrip("/"))
-        if name not in STATIC_FILES:
-            self._send_json({"error": "not found"}, status=404)
-            return
-        file_path = DASHBOARD_DIR / name
-        if not file_path.is_file():
+        root = self.static_dir.resolve()
+        if not root.is_dir():
             self._send_json({"error": "dashboard assets missing"}, status=503)
             return
-        body = file_path.read_bytes()
+
+        rel = unquote(path).lstrip("/")
+        if not rel or rel.endswith("/"):
+            rel += "index.html"
+        candidate = root / rel
+        if candidate.is_dir():
+            candidate = candidate / "index.html"
+        if not candidate.is_file() and not candidate.suffix:
+            html = candidate.with_suffix(".html")
+            if html.is_file():
+                candidate = html
+
+        resolved = candidate.resolve()
+        if (resolved == root or root not in resolved.parents
+                or not resolved.is_file()
+                or resolved.suffix.lower() not in STATIC_SUFFIXES):
+            self._send_json({"error": "not found"}, status=404)
+            return
+
+        body = resolved.read_bytes()
         self.send_response(200)
-        self.send_header("Content-Type", STATIC_FILES[name])
+        self.send_header("Content-Type", static_content_type(resolved))
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(body)
 
@@ -985,6 +1030,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8099)
+    parser.add_argument("--static-dir", default=os.environ.get(
+        "DASHBOARD_STATIC_DIR", str(DASHBOARD_DIR)),
+        help="Frontend static assets to serve (Next.js export or legacy dist)")
     parser.add_argument("--allow-no-auth", action="store_true",
                         help="Loopback preview without any auth configured (not for shared hosts)")
     args = parser.parse_args(argv)
@@ -1002,10 +1050,12 @@ def main(argv: list[str] | None = None) -> int:
     DashboardHandler.service = wrap_provider(NeonProvider())
     DashboardHandler.token = token
     DashboardHandler.login_enabled = password_login
+    DashboardHandler.static_dir = Path(args.static_dir).resolve()
     server = ThreadingHTTPServer((args.host, args.port), DashboardHandler)
     print(f"dashboard: listening on http://{args.host}:{args.port}/ "
           f"(read-only; token={'on' if token else 'off'}, "
-          f"login={'on' if password_login else 'off'})", flush=True)
+          f"login={'on' if password_login else 'off'}, "
+          f"static={DashboardHandler.static_dir})", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

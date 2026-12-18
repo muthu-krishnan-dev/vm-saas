@@ -18,12 +18,13 @@ service runs independently and is unaffected by this process.
   `leadership.leadership_status`. Every connection is opened with
   `default_transaction_read_only=on` on top of the existing
   `secrets/neon-*.env` credentials (server-side only).
-- `dashboard/dist/index.html` + `app.css` + `app.js` + `login.html` —
-  dark, responsive single-page UI (fleet table/cards, leadership
-  timeline, SVG load/memory sparklines from *stored* metric samples
-  only, monitoring gaps, failures, read-only recovery queue) and a
-  sign-in page. Loading, empty, and error states are handled in the
-  frontend. This is the directory the server publishes.
+- `dashboard-next/out/` — exported Next.js frontend (built from
+  `dashboard-next/`): dark, responsive app-router UI with Overview,
+  Fleet, Leadership, Monitoring (SVG load/memory sparklines from
+  *stored* metric samples only, gaps, failures, state events),
+  Recovery, Settings, and sign-in pages. The Python server publishes
+  this static export and owns the API/auth routes on the same origin.
+  `dashboard/dist/` remains only as a rollback copy of the legacy UI.
 
 Secret hygiene: registry `connection` blocks (SSH users, hosts, key
 references) are stripped by a curated projection
@@ -37,10 +38,11 @@ references) are stripped by a curated projection
 
 ```bash
 cd /data/home/infra-management
+(cd dashboard-next && npm ci --no-audit --no-fund && npm run build)
 export DASHBOARD_USER='admin'
 export DASHBOARD_PASS_HASH="$(printf '%s' 'choose-a-password' | sha256sum | cut -d' ' -f1)"
-python3 scripts/dashboard_server.py            # http://127.0.0.1:8099/
-# open the URL; you will be redirected to /login.html
+python3 scripts/dashboard_server.py --static-dir dashboard-next/out
+# http://127.0.0.1:8099/ redirects to /overview/, then to /login/ if unauthenticated
 ```
 
 Credentials can also be placed in `secrets/dashboard.env` as
@@ -58,8 +60,12 @@ The legacy token path is still available for old tunnel links:
 and removes it from the address bar; prefer the login page for new
 links because URL tokens leak through browser history and sharing.
 
-Options: `--host`, `--port`, `--allow-no-auth` (loopback preview only;
-refuses to start unless a token or password login is configured).
+Options: `--host`, `--port`, `--static-dir` (or `DASHBOARD_STATIC_DIR`;
+defaults to `dashboard/dist` for compatibility), `--allow-no-auth`
+(loopback preview only; refuses to start unless a token or password
+login is configured). `deploy/deploy_dashboard.sh` builds the Next.js
+export and sets `DASHBOARD_STATIC_DIR` to `dashboard/next-dist` in the
+systemd unit, so the published dashboard is the new frontend.
 
 ### API (all GET, session cookie or Bearer / `X-Dashboard-Token` auth)
 

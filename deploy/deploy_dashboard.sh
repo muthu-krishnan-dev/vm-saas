@@ -6,6 +6,8 @@ set -euo pipefail
 
 ROOT="/data/home/infra-management"
 DASHBOARD_DIST="$ROOT/dashboard/dist"
+DASHBOARD_NEXT="$ROOT/dashboard-next"
+DASHBOARD_NEXT_OUT="$DASHBOARD_NEXT/out"
 DEPLOY_ROOT="~/fleetmon/dashboard"
 DEPLOY_ABS="/data/home/fleetmon/dashboard"
 SCRIPTS="dashboard_server.py dashboard_service.py cloudflare_tunnel.py leadership.py lease.py fleet_monitor.py infra_registry.py recovery_jobs.py rotation.py"
@@ -97,10 +99,11 @@ deploy_vm() {
   local scp_cmd="scp ${SCP_OPTS[@]}"
 
   # Create directories
-  run "$ssh_cmd 'mkdir -p $DEPLOY_ROOT/scripts $DEPLOY_ROOT/dashboard/dist $DEPLOY_ROOT/secrets $DEPLOY_ROOT/state $DEPLOY_ROOT/logs'"
+  run "$ssh_cmd 'mkdir -p $DEPLOY_ROOT/scripts $DEPLOY_ROOT/dashboard/dist $DEPLOY_ROOT/dashboard/next-dist $DEPLOY_ROOT/secrets $DEPLOY_ROOT/state $DEPLOY_ROOT/logs'"
 
-  # Copy dashboard assets
+  # Copy legacy dashboard assets for rollback, then the Next.js frontend export
   run "$scp_cmd $DASHBOARD_DIST/index.html $DASHBOARD_DIST/login.html $DASHBOARD_DIST/app.css $DASHBOARD_DIST/app.js $user@$host:$DEPLOY_ROOT/dashboard/dist/"
+  run "$scp_cmd -r $DASHBOARD_NEXT_OUT/. $user@$host:$DEPLOY_ROOT/dashboard/next-dist/"
 
   # Copy scripts
   for s in $SCRIPTS; do
@@ -138,6 +141,7 @@ Type=simple
 User=user
 WorkingDirectory=$DEPLOY_ABS
 Environment=DASHBOARD_TOKEN=${DASHBOARD_TOKEN:-}
+Environment=DASHBOARD_STATIC_DIR=$DEPLOY_ABS/dashboard/next-dist
 $auth_env
 ExecStart=$DEPLOY_ABS/scripts/dashboard_service.py --host 127.0.0.1 --port 8099
 Restart=on-failure
@@ -205,6 +209,17 @@ if [[ -z ${DASHBOARD_TOKEN:-} && -z "$DASHBOARD_PASS_HASH"
   DASHBOARD_TOKEN=$(openssl rand -hex 32)
   echo "Generated legacy DASHBOARD_TOKEN (stored in the systemd unit)"
   export DASHBOARD_TOKEN
+fi
+
+echo "Building Next.js dashboard export..."
+if [[ $DRY_RUN -eq 1 ]]; then
+  run "cd $DASHBOARD_NEXT && npm ci --no-audit --no-fund && npm run build"
+else
+  (cd "$DASHBOARD_NEXT" && npm ci --no-audit --no-fund && npm run build)
+fi
+if [[ $DRY_RUN -eq 0 && ! -f "$DASHBOARD_NEXT_OUT/index.html" ]]; then
+  echo "Next.js export missing: $DASHBOARD_NEXT_OUT/index.html" >&2
+  exit 1
 fi
 
 # Deploy to all VMs
