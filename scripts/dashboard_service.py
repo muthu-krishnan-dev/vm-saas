@@ -93,7 +93,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1", help="Dashboard bind host (loopback only)")
     parser.add_argument("--port", type=int, default=8099, help="Dashboard port")
-    parser.add_argument("--static-dir", default=str(ROOT / "dashboard-next" / "out"), help="Static frontend dir")
+    default_static = ROOT / "dashboard-next" / "out"
+    if not (default_static / "index.html").exists():
+        for cand in [ROOT / "dashboard" / "next-dist", ROOT / "dashboard" / "dist"]:
+            if (cand / "index.html").exists():
+                default_static = cand
+                break
+    parser.add_argument("--static-dir", default=str(default_static), help="Static frontend dir")
     parser.add_argument("--allow-no-auth", action="store_true",
                         help="Loopback preview without any dashboard auth (not for shared hosts)")
     parser.add_argument("--poll-seconds", type=int, default=30,
