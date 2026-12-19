@@ -1,7 +1,9 @@
 use std::{collections::HashMap, path::Path, process::Command};
 
+use native_tls::TlsConnector;
+use postgres_native_tls::MakeTlsConnector;
 use serde_json::Value;
-use tokio_postgres::{Client, NoTls, Row};
+use tokio_postgres::{Client, Row};
 
 use crate::{
     config::Config,
@@ -34,8 +36,14 @@ impl Db {
     }
 
     async fn connect_one(dsn: &str, name: &str) -> Result<Client, String> {
-        let (client, connection) = tokio_postgres::connect(dsn, NoTls).await.map_err(|e| format!("{name} db unavailable: {e}"))?;
-        tokio::spawn(async move { let _ = connection.await; });
+        let tls = TlsConnector::builder().build().map_err(|e| format!("{name} tls init failed: {e}"))?;
+        let connector = MakeTlsConnector::new(tls);
+        let (client, connection) = tokio_postgres::connect(dsn, connector).await.map_err(|e| {
+            eprintln!("dashboard: {name} db connect error: {e:?}");
+            format!("{name} db unavailable: {e}")
+        })?;
+        let name_owned = name.to_string();
+        tokio::spawn(async move { if let Err(e) = connection.await { eprintln!("dashboard: {name_owned} db connection error: {e:?}"); } });
         Ok(client)
     }
     async fn registry(&self) -> Result<Client, String> { Self::connect_one(&self.registry_dsn, "registry").await }
@@ -45,8 +53,8 @@ impl Db {
     pub async fn nodes(&self) -> Result<Vec<NodeRow>, String> {
         let client = self.registry().await?;
         let sql = format!(
-            "SELECT node_id, display_name, role, desired_state, actual_state, enabled, tailscale_name, public_host, ssh_port, os, arch, cpu_cores, memory_mb, disk_gb, tags, metadata, created_at, updated_at, last_seen_at \
-             FROM {}.nodes ORDER BY node_id",
+            "SELECT node_id, display_name, NULL::text as role, desired_lifecycle_state::text as desired_state, lifecycle_state::text as actual_state, enabled, NULL::text as tailscale_name, NULL::text as public_host, NULL::int as ssh_port, NULL::text as os, NULL::text as arch, cpu_cores, memory_mb, COALESCE(root_disk_gb,0)::int as disk_gb, '[]'::jsonb as tags, metadata, created_at, updated_at, NULL::timestamptz as last_seen_at \
+             FROM {}.infrastructure_nodes WHERE deleted_at IS NULL ORDER BY node_id",
             self.registry_schema
         );
         let rows = client.query(&sql, &[]).await.map_err(db_err)?;
@@ -56,8 +64,8 @@ impl Db {
     pub async fn node_by_id(&self, node_id: &str) -> Result<Option<NodeRow>, String> {
         let client = self.registry().await?;
         let sql = format!(
-            "SELECT node_id, display_name, role, desired_state, actual_state, enabled, tailscale_name, public_host, ssh_port, os, arch, cpu_cores, memory_mb, disk_gb, tags, metadata, created_at, updated_at, last_seen_at \
-             FROM {}.nodes WHERE node_id = $1",
+            "SELECT node_id, display_name, NULL::text as role, desired_lifecycle_state::text as desired_state, lifecycle_state::text as actual_state, enabled, NULL::text as tailscale_name, NULL::text as public_host, NULL::int as ssh_port, NULL::text as os, NULL::text as arch, cpu_cores, memory_mb, COALESCE(root_disk_gb,0)::int as disk_gb, '[]'::jsonb as tags, metadata, created_at, updated_at, NULL::timestamptz as last_seen_at \
+             FROM {}.infrastructure_nodes WHERE node_id = $1 AND deleted_at IS NULL",
             self.registry_schema
         );
         let row = client.query_opt(&sql, &[&node_id]).await.map_err(db_err)?;
@@ -67,8 +75,8 @@ impl Db {
     pub async fn latest_health(&self) -> Result<HashMap<String, HealthRow>, String> {
         let client = self.monitoring().await?;
         let sql = format!(
-            "SELECT DISTINCT ON (node_id) node_id, health_state, provider_state, ssh_state, runtime_state, lifecycle_state, failure_category, failure_detail, source, consecutive_failures, consecutive_timeouts, metrics, observed_at, last_success_at \
-             FROM {}.node_current_state ORDER BY node_id, updated_at DESC",
+            "SELECT node_id, health_state, provider_state, ssh_state, runtime_state, lifecycle_state, failure_category, failure_detail, source, consecutive_failures, consecutive_timeouts, metrics, observed_at, last_success_at \
+             FROM {}.node_health_latest",
             self.monitoring_schema
         );
         let rows = client.query(&sql, &[]).await.map_err(db_err)?;
@@ -103,8 +111,8 @@ impl Db {
 
     pub async fn leadership_lease(&self, scope: &str) -> Result<Option<Row>, String> {
         let client = self.control().await?;
-        let sql = "SELECT scope, job_id, owner, runner_id, generation, acquired_at, renewed_at, expires_at, state, last_error FROM infra_lease.execution_leases WHERE scope = $1";
-        client.query_opt(sql, &[&scope]).await.map_err(db_err)
+        let sql = format!("SELECT scope, job_id, runner_id, lease_owner AS owner, generation, acquired_at, renewed_at, expires_at, state, last_error FROM {}.execution_leases WHERE scope = $1", self.control_schema);
+        client.query_opt(&sql, &[&scope]).await.map_err(db_err)
     }
 
     pub async fn rotation_state(&self) -> Result<Option<Row>, String> {
@@ -130,8 +138,8 @@ impl Db {
         let sql = format!(
             "WITH lease AS (
                 SELECT row_to_json(t) j FROM (
-                    SELECT scope, job_id, owner, runner_id, generation, acquired_at, renewed_at, expires_at, state, last_error
-                    FROM infra_lease.execution_leases WHERE scope = 'controller'
+                    SELECT scope, job_id, runner_id, lease_owner AS owner, generation, acquired_at, renewed_at, expires_at, state, last_error
+                    FROM {}.execution_leases WHERE scope = 'controller'
                 ) t
             ), rot AS (
                 SELECT row_to_json(t) j FROM (
@@ -145,7 +153,7 @@ impl Db {
                 ) t
             )
             SELECT (SELECT j FROM lease) AS lease, (SELECT j FROM rot) AS rotation, (SELECT j FROM hist) AS history",
-            self.control_schema, self.control_schema
+            self.control_schema, self.control_schema, self.control_schema
         );
         let row = client.query_one(&sql, &[&history_limit]).await.map_err(db_err)?;
         let lease: Value = row.try_get("lease").unwrap_or(Value::Null);
@@ -208,7 +216,11 @@ impl Db {
     }
 }
 
-fn db_err<E: std::fmt::Display>(e: E) -> String { format!("db error: {e}") }
+fn db_err<E: std::fmt::Debug + std::fmt::Display>(e: E) -> String {
+    let msg = format!("db error: {e} | debug: {e:?}");
+    eprintln!("dashboard: query {msg}");
+    msg
+}
 
 #[derive(Clone, Debug)]
 pub struct TsPeer {

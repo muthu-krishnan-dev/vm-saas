@@ -54,11 +54,11 @@ fn db_unavailable() -> Response {
 }
 
 pub async fn overview(State(state): State<AppState>) -> Response {
-    let (views_res, rot_res) = tokio::join!(build_node_views(&state), state.db.rotation_state());
+    let (views_res, ctrl_res) = tokio::join!(build_node_views(&state), state.db.control_snapshot(0));
     match views_res {
         Ok((views, leadership, _, _)) => {
-            let rotation = rot_res.ok().flatten();
-            Json(build_overview(&views, leadership, rotation.as_ref())).into_response()
+            let rotation_json = ctrl_res.ok().and_then(|v| v.get("rotation").cloned()).unwrap_or(Value::Null);
+            Json(build_overview_json(&views, leadership, &rotation_json)).into_response()
         }
         Err(_) => db_unavailable(),
     }
@@ -281,7 +281,7 @@ async fn build_node_views(state: &AppState) -> Result<(Vec<NodeView>, Value, Opt
     Ok((views, leadership, None, nodes.clone()))
 }
 
-fn build_overview(views: &[NodeView], leadership: Value, rotation: Option<&tokio_postgres::Row>) -> Value {
+fn build_overview_json(views: &[NodeView], leadership: Value, rotation: &Value) -> Value {
     let counts = summarize(views);
     let leader_node = views.iter().find(|v| v.role == "controller").map(|v| v.base.node_id.clone());
     let observed: Vec<String> = views.iter().filter_map(|v| v.observed_at.clone()).collect();
@@ -298,43 +298,137 @@ fn build_overview(views: &[NodeView], leadership: Value, rotation: Option<&tokio
             "expires_at": leadership.get("expires_at"),
             "lease_renewed_at": leadership.get("lease_renewed_at"),
         },
-        "rotation": rotation_summary(rotation),
+        "rotation": rotation_summary_json(rotation),
         "last_successful_cycle_at": last_successful_cycle_at,
         "fresh_nodes": ready,
     })
 }
 
+fn rotation_summary_json(v: &Value) -> Value {
+    if v.is_null() { return json!({"state": null}); }
+    json!({
+        "state": v.get("state"),
+        "current_controller": v.get("current_controller"),
+        "next_candidate": v.get("next_candidate"),
+        "next_handover_at": v.get("next_handover_at"),
+        "leadership_generation": v.get("leadership_generation"),
+        "last_candidate": v.get("last_candidate"),
+        "last_candidate_failed_at": v.get("last_candidate_failed_at"),
+        "min_interval_seconds": v.get("min_interval_seconds"),
+        "max_interval_seconds": v.get("max_interval_seconds"),
+        "wake_policy": v.get("wake_policy"),
+        "updated_at": v.get("updated_at"),
+    })
+}
+
 async fn build_leadership_payload(state: &AppState, history_limit: i64) -> Result<Value, String> {
-    let (nodes_res, lease_res, rotation_res, history_res) = tokio::join!(
-        state.db.nodes(),
-        state.db.leadership_lease("controller"),
-        state.db.rotation_state(),
-        state.db.rotation_history(history_limit, 0)
-    );
+    let (nodes_res, ctrl_res) = tokio::join!(state.db.nodes(), state.db.control_snapshot(history_limit));
     let nodes = nodes_res?;
-    let lease = lease_res?;
-    let rotation = rotation_res?;
-    let history_rows = history_res?;
-    let leadership = leadership_json(lease.as_ref());
+    let ctrl = ctrl_res?;
+    let lease_v = ctrl.get("lease").cloned().unwrap_or(Value::Null);
+    let rotation_v = ctrl.get("rotation").cloned().unwrap_or(Value::Null);
+    let history_v = ctrl.get("history").cloned().unwrap_or_else(|| json!([]));
+    let history_rows: Vec<Value> = history_v.as_array().cloned().unwrap_or_default();
+    let leadership = leadership_json_from_value(&lease_v);
     let leader_node_id = holder_to_node_id(leadership.get("holder").and_then(|v| v.as_str()), &nodes);
-    let history: Vec<Value> = history_rows.iter().map(public_history_row).collect();
-    let timeline = leadership_timeline(&history_rows, leader_node_id.as_deref().filter(|_| leadership.get("leader_active").and_then(|v|v.as_bool()).unwrap_or(false)), iso(lease.as_ref().and_then(|r| r.try_get::<_, DateTime<Utc>>("acquired_at").ok())), now());
+    let history: Vec<Value> = history_rows.iter().map(public_history_row_json).collect();
+    let acquired_at = lease_v.get("acquired_at").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let renewed_at = lease_v.get("renewed_at").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let effective_state = lease_v.get("state").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let active = leadership.get("leader_active").and_then(|v| v.as_bool()).unwrap_or(false);
+    let timeline = leadership_timeline_json(&history_rows, leader_node_id.as_deref().filter(|_| active), acquired_at.clone());
     Ok(json!({
         "generated_at": iso(Some(now())),
         "leader": {
             "holder": leadership.get("holder"),
             "node_id": leader_node_id,
-            "active": leadership.get("leader_active").and_then(|v| v.as_bool()).unwrap_or(false),
+            "active": active,
             "generation": leadership.get("generation"),
             "expires_at": leadership.get("expires_at"),
-            "acquired_at": iso(lease.as_ref().and_then(|r| r.try_get::<_, DateTime<Utc>>("acquired_at").ok())),
-            "renewed_at": iso(lease.as_ref().and_then(|r| r.try_get::<_, DateTime<Utc>>("renewed_at").ok())),
-            "effective_state": lease.as_ref().and_then(|r| r.try_get::<_, String>("state").ok()),
+            "acquired_at": acquired_at,
+            "renewed_at": renewed_at,
+            "effective_state": effective_state,
         },
-        "rotation": rotation_summary(rotation.as_ref()),
+        "rotation": rotation_summary_json(&rotation_v),
         "history": history,
         "timeline": timeline,
     }))
+}
+
+fn leadership_json_from_value(v: &Value) -> Value {
+    if v.is_null() { return json!({"leader_active": false, "holder": null, "generation": null, "expires_at": null, "lease_renewed_at": null, "lease": null}); }
+    let state = v.get("state").and_then(|x| x.as_str()).unwrap_or("");
+    let expires_at = v.get("expires_at").and_then(|x| x.as_str());
+    let renewed_at = v.get("renewed_at").and_then(|x| x.as_str());
+    let acquired_at = v.get("acquired_at").and_then(|x| x.as_str());
+    let holder = v.get("owner").and_then(|x| x.as_str()).map(|s| s.to_string());
+    let generation = v.get("generation").and_then(|x| x.as_i64());
+    let active = state == "active" && expires_at.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|dt| dt.with_timezone(&Utc) > now()).unwrap_or(false);
+    json!({
+        "leader_active": active,
+        "holder": if active { holder.clone() } else { None::<String> },
+        "generation": if active { generation } else { None },
+        "expires_at": if active { expires_at } else { None },
+        "lease_renewed_at": renewed_at,
+        "lease": {
+            "acquired_at": acquired_at,
+            "renewed_at": renewed_at,
+            "expires_at": expires_at,
+            "effective_state": if active { "active" } else { "expired" },
+            "owner": holder,
+            "generation": generation,
+        }
+    })
+}
+
+fn public_history_row_json(r: &Value) -> Value {
+    let detail = r.get("detail").cloned().unwrap_or_else(|| json!({}));
+    let actual = detail.get("actual_controller").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let new_holder = detail.get("new_holder").and_then(|v| v.as_str()).map(|s| s.to_string());
+    json!({
+        "id": r.get("id"),
+        "occurred_at": r.get("occurred_at"),
+        "from_controller": r.get("from_controller"),
+        "to_candidate": r.get("to_candidate"),
+        "actual_controller": actual,
+        "new_holder": new_holder,
+        "outcome": r.get("outcome"),
+        "generation_before": r.get("leadership_generation_before"),
+        "generation_after": r.get("leadership_generation_after"),
+        "wake_attempted": r.get("wake_attempted").and_then(|v| v.as_bool()).unwrap_or(false),
+    })
+}
+
+fn leadership_timeline_json(history_rows: &[Value], current_node_id: Option<&str>, current_since: Option<String>) -> Vec<Value> {
+    let mut succeeded: Vec<&Value> = history_rows.iter().filter(|r| r.get("outcome").and_then(|v| v.as_str()) == Some("succeeded")).collect();
+    succeeded.reverse();
+    let mut segments: Vec<Value> = Vec::new();
+    for idx in 0..succeeded.len() {
+        let entry = succeeded[idx];
+        let detail = entry.get("detail").cloned().unwrap_or_else(|| json!({}));
+        let node_id = detail.get("actual_controller").and_then(|v| v.as_str()).map(|s| s.to_string())
+            .or_else(|| entry.get("to_candidate").and_then(|v| v.as_str()).map(|s| s.to_string()));
+        let end = if idx + 1 < succeeded.len() { succeeded[idx+1].get("occurred_at").cloned() } else { None };
+        segments.push(json!({
+            "node_id": node_id,
+            "start": entry.get("occurred_at"),
+            "end": end,
+            "generation_after": entry.get("leadership_generation_after"),
+            "current": false,
+        }));
+    }
+    if let Some(cur) = current_node_id {
+        let start = current_since;
+        let last_matches = segments.last().and_then(|s| s.get("node_id")).and_then(|v| v.as_str()) == Some(cur);
+        if last_matches {
+            if let Some(last) = segments.last_mut() { last["end"] = Value::Null; last["current"] = Value::Bool(true); }
+        } else {
+            segments.push(json!({"node_id": cur, "start": start, "end": null, "generation_after": null, "current": true}));
+        }
+    } else if let Some(last) = segments.last_mut() {
+        last["current"] = Value::Bool(false);
+    }
+    segments
 }
 
 fn leadership_json(row: Option<&tokio_postgres::Row>) -> Value {
