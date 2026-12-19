@@ -171,7 +171,7 @@ impl Db {
                 ) s
             ), jobs AS (
                 SELECT COALESCE(json_agg(row_to_json(t) ORDER BY t.updated_at DESC), '[]'::json) j FROM (
-                    SELECT job_id, job_type, node_id, failure_category, reason, status, priority, claimed_by, claim_expires_at, attempts, last_error, result, created_at, updated_at
+                    SELECT job_id, job_type, node_id, reason, status, priority, claimed_by, claim_expires_at, attempts, last_error, result, created_at, updated_at
                     FROM {}.recovery_jobs ORDER BY updated_at DESC LIMIT $1
                 ) t
             )
@@ -209,7 +209,7 @@ impl Db {
     pub async fn recovery_jobs(&self, limit: i64) -> Result<Vec<Row>, String> {
         let client = self.control().await?;
         let sql = format!(
-            "SELECT job_id, job_type, node_id, failure_category, reason, status, priority, claimed_by, claim_expires_at, attempts, last_error, result, created_at, updated_at FROM {}.recovery_jobs ORDER BY updated_at DESC LIMIT $1",
+            "SELECT job_id, job_type, node_id, reason, status, priority, claimed_by, claim_expires_at, attempts, last_error, result, created_at, updated_at FROM {}.recovery_jobs ORDER BY updated_at DESC LIMIT $1",
             self.control_schema
         );
         client.query(&sql, &[&limit]).await.map_err(db_err)
