@@ -187,7 +187,7 @@ impl Db {
     pub async fn monitoring_events(&self, limit: i64) -> Result<Vec<Row>, String> {
         let client = self.monitoring().await?;
         let sql = format!(
-            "SELECT node_id, previous_health, new_health, failure_category, occurred_at FROM {}.state_transitions ORDER BY occurred_at DESC LIMIT $1",
+            "SELECT node_id, previous_health, new_health, failure_category, occurred_at FROM {}.health_state_events ORDER BY occurred_at DESC LIMIT $1",
             self.monitoring_schema
         );
         client.query(&sql, &[&limit]).await.map_err(db_err)
