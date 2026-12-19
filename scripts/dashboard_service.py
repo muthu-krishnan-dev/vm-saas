@@ -77,17 +77,23 @@ def _stop_child(child: subprocess.Popen | None, why: str) -> None:
         child.wait(timeout=10)
 
 
-def dashboard_argv(config, root: Path = ROOT) -> list[str]:
-    return [sys.executable, str(root / "scripts" / "dashboard_server.py"),
-            "--host", config.host,
-            "--port", str(config.port),
-            "--allow-no-auth" if config.allow_no_auth else ""]
+def dashboard_argv(args: argparse.Namespace, root: Path = ROOT) -> list[str]:
+    rust_bin = root / "dashboard-rs" / "target" / "release" / "fleet-dashboard"
+    if rust_bin.exists() and os.access(rust_bin, os.X_OK):
+        argv = [str(rust_bin), "--host", args.host, "--port", str(args.port), "--static-dir", args.static_dir]
+    else:
+        argv = [sys.executable, str(root / "scripts" / "dashboard_server.py"),
+                "--host", args.host, "--port", str(args.port), "--static-dir", args.static_dir]
+    if args.allow_no_auth:
+        argv.append("--allow-no-auth")
+    return argv
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1", help="Dashboard bind host (loopback only)")
     parser.add_argument("--port", type=int, default=8099, help="Dashboard port")
+    parser.add_argument("--static-dir", default=str(ROOT / "dashboard-next" / "out"), help="Static frontend dir")
     parser.add_argument("--allow-no-auth", action="store_true",
                         help="Loopback preview without any dashboard auth (not for shared hosts)")
     parser.add_argument("--poll-seconds", type=int, default=30,
@@ -109,15 +115,13 @@ def main(argv: list[str] | None = None) -> int:
             holder = status.get("holder") if status.get("leader_active") else None
             if should_run(holder, hostname):
                 if child is None or child.poll() is not None:
-                    argv = [sys.executable, str(ROOT / "scripts" / "dashboard_server.py"),
-                            "--host", args.host, "--port", str(args.port)]
-                    if args.allow_no_auth:
-                        argv.append("--allow-no-auth")
+                    argv = dashboard_argv(args)
                     env = os.environ.copy()
-                    if not args.allow_no_auth:
-                        env.setdefault("DASHBOARD_TOKEN", os.environ.get("DASHBOARD_TOKEN", ""))
+                    env.setdefault("DASHBOARD_TOKEN", os.environ.get("DASHBOARD_TOKEN", ""))
+                    env.setdefault("DASHBOARD_USER", os.environ.get("DASHBOARD_USER", "admin"))
+                    env.setdefault("DASHBOARD_PASS_HASH", os.environ.get("DASHBOARD_PASS_HASH", ""))
                     child = subprocess.Popen(argv, cwd=str(ROOT), env=env)
-                    print(f"dashboard-service: leader is this host; dashboard started pid={child.pid}",
+                    print(f"dashboard-service: leader is this host; dashboard started pid={child.pid} argv={argv[0]}",
                           flush=True)
             else:
                 _stop_child(child, "not leader")

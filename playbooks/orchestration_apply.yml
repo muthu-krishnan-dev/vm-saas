@@ -1,0 +1,217 @@
+---
+- name: Apply one orchestration operation
+  hosts: "{{ target_hosts | default('all_servers') }}"
+  gather_facts: false
+  become: true
+  any_errors_fatal: true
+  tasks:
+    - name: Validate orchestration payload
+      ansible.builtin.assert:
+        that:
+          - orchestration.operation_type in ['DEPLOY', 'STOP', 'RESTART', 'REMOVE']
+          - orchestration.container_name is match('^[A-Za-z0-9][A-Za-z0-9_.-]{1,127}$')
+          - orchestration.app_id is match('^[a-z0-9][a-z0-9_.-]{2,63}$')
+          - orchestration.config_hash is match('^[a-f0-9]{64}$')
+          - orchestration.image is match('^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,511}$')
+        fail_msg: invalid orchestration payload
+
+    - name: Build runtime environment from reference names
+      ansible.builtin.set_fact:
+        runtime_env: "{{ runtime_env | default({}) | combine({item.key: lookup('env', item.value[4:])}) }}"
+      loop: "{{ (orchestration.spec.secretRefs | default({})) | dict2items }}"
+      loop_control:
+        label: "{{ item.key }} -> {{ item.value }}"
+
+    - name: Ensure referenced secret variables are set
+      ansible.builtin.assert:
+        that: runtime_env[item.key] | length > 0
+        fail_msg: "missing referenced environment variable for {{ item.key }} ({{ item.value }})"
+      loop: "{{ (orchestration.spec.secretRefs | default({})) | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+
+    - name: Inspect current container
+      ansible.builtin.command:
+        argv: [docker, container, inspect, "{{ orchestration.container_name }}"]
+      register: container_inspect
+      changed_when: false
+      failed_when: false
+
+    - name: Set missing-container facts
+      ansible.builtin.set_fact:
+        container_exists: false
+        container_running: false
+        container_config_hash: ""
+      when: container_inspect.rc != 0
+
+    - name: Parse current container
+      ansible.builtin.set_fact:
+        container_json: "{{ container_inspect.stdout | from_json }}"
+      when: container_inspect.rc == 0
+
+    - name: Set current-container facts
+      ansible.builtin.set_fact:
+        container_exists: true
+        container_running: "{{ container_json[0].State.Running | default(false) }}"
+        container_config_hash: "{{ (container_json[0].Config.Labels | default({}))['infra.config.hash'] | default('') }}"
+      when: container_inspect.rc == 0
+
+    - name: Stop existing container before replacement
+      ansible.builtin.command:
+        argv: [docker, container, stop, "{{ orchestration.container_name }}"]
+      register: replace_stop
+      changed_when: replace_stop.rc == 0
+      failed_when: replace_stop.rc != 0 and 'not running' not in (replace_stop.stderr | default(''))
+      when:
+        - orchestration.operation_type == 'DEPLOY'
+        - container_exists
+        - container_running
+        - container_config_hash != orchestration.config_hash
+
+    - name: Remove existing container before replacement
+      ansible.builtin.command:
+        argv: [docker, container, rm, "{{ orchestration.container_name }}"]
+      register: replace_remove
+      changed_when: replace_remove.rc == 0
+      when:
+        - orchestration.operation_type == 'DEPLOY'
+        - container_exists
+        - container_config_hash != orchestration.config_hash
+
+    - name: Start existing matching container
+      ansible.builtin.command:
+        argv: [docker, container, start, "{{ orchestration.container_name }}"]
+      register: matching_start
+      changed_when: matching_start.rc == 0
+      when:
+        - orchestration.operation_type == 'DEPLOY'
+        - container_exists
+        - not container_running
+        - container_config_hash == orchestration.config_hash
+
+    - name: Build base Docker arguments
+      ansible.builtin.set_fact:
+        base_args:
+          - run
+          - --detach
+          - --name
+          - "{{ orchestration.container_name }}"
+          - --restart
+          - "{{ orchestration.spec.restartPolicy }}"
+
+    - name: Build label arguments
+      ansible.builtin.set_fact:
+        label_args:
+          - --label
+          - "infra.app.id={{ orchestration.app_id }}"
+          - --label
+          - "infra.app.name={{ orchestration.name }}"
+          - --label
+          - "infra.config.hash={{ orchestration.config_hash }}"
+          - --label
+          - "infra.replica={{ orchestration.replica_index }}"
+
+    - name: Build environment arguments
+      ansible.builtin.set_fact:
+        env_args: "{{ env_args | default([]) + ['--env', item] }}"
+      loop: "{{ ((orchestration.spec.environment | default({})).keys() | list) + ((orchestration.spec.secretRefs | default({})).keys() | list) }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Build publish specification
+      ansible.builtin.set_fact:
+        publish_spec: >-
+          {% if item.hostPort %}{{ item.hostIp }}:{{ item.hostPort }}:{{ item.containerPort }}{% else %}{{ item.containerPort }}{% endif %}/{{ item.protocol }}
+      loop: "{{ orchestration.spec.ports | default([]) }}"
+      loop_control:
+        label: "{{ item.containerPort }}"
+
+    - name: Build publish arguments
+      ansible.builtin.set_fact:
+        port_args: "{{ port_args | default([]) + ['--publish', publish_spec | trim] }}"
+      loop: "{{ orchestration.spec.ports | default([]) }}"
+      loop_control:
+        label: "{{ item.containerPort }}"
+
+    - name: Build volume arguments
+      ansible.builtin.set_fact:
+        volume_args: "{{ volume_args | default([]) + ['--volume', item.source + ':' + item.target + ':' + item.mode] }}"
+      loop: "{{ orchestration.spec.volumes | default([]) }}"
+      loop_control:
+        label: "{{ item.target }}"
+
+    - name: Build resource arguments
+      ansible.builtin.set_fact:
+        resource_args: "{{ ['--cpus', orchestration.spec.resources.cpuCores | string, '--memory', (orchestration.spec.resources.memoryMb | int | string) + 'm'] }}"
+
+    - name: Build health-check arguments
+      ansible.builtin.set_fact:
+        health_args: "{{ ['--health-cmd', orchestration.spec.healthCheck.test | to_json, '--health-interval', (orchestration.spec.healthCheck.intervalSeconds | int | string) + 's', '--health-timeout', (orchestration.spec.healthCheck.timeoutSeconds | int | string) + 's', '--health-retries', orchestration.spec.healthCheck.retries | string, '--health-start-period', (orchestration.spec.healthCheck.startPeriodSeconds | int | string) + 's'] }}"
+      when: orchestration.spec.healthCheck.enabled | default(false)
+
+    - name: Set empty health-check arguments
+      ansible.builtin.set_fact:
+        health_args: []
+      when: not (orchestration.spec.healthCheck.enabled | default(false))
+
+    - name: Create container
+      ansible.builtin.command:
+        argv: "{{ base_args + label_args + (env_args | default([])) + (port_args | default([])) + (volume_args | default([])) + resource_args + health_args + [orchestration.image] }}"
+      environment: "{{ runtime_env | default({}) }}"
+      register: container_create
+      changed_when: container_create.rc == 0
+      when:
+        - orchestration.operation_type == 'DEPLOY'
+        - not container_exists or container_config_hash != orchestration.config_hash
+
+    - name: Stop container
+      ansible.builtin.command:
+        argv: [docker, container, stop, "{{ orchestration.container_name }}"]
+      register: container_stop
+      changed_when: container_stop.rc == 0
+      failed_when: container_stop.rc != 0 and 'not running' not in (container_stop.stderr | default(''))
+      when:
+        - orchestration.operation_type == 'STOP'
+        - container_running
+
+    - name: Assert container exists before restart
+      ansible.builtin.assert:
+        that: container_exists
+        fail_msg: container does not exist
+      when: orchestration.operation_type == 'RESTART'
+
+    - name: Restart container
+      ansible.builtin.command:
+        argv: [docker, container, restart, "{{ orchestration.container_name }}"]
+      register: container_restart
+      changed_when: container_restart.rc == 0
+      when: orchestration.operation_type == 'RESTART'
+
+    - name: Stop container before removal
+      ansible.builtin.command:
+        argv: [docker, container, stop, "{{ orchestration.container_name }}"]
+      register: remove_stop
+      changed_when: remove_stop.rc == 0
+      failed_when: remove_stop.rc != 0 and 'not running' not in (remove_stop.stderr | default(''))
+      when:
+        - orchestration.operation_type == 'REMOVE'
+        - container_running
+
+    - name: Remove container
+      ansible.builtin.command:
+        argv: [docker, container, rm, "{{ orchestration.container_name }}"]
+      register: container_remove
+      changed_when: container_remove.rc == 0
+      when:
+        - orchestration.operation_type == 'REMOVE'
+        - container_exists
+
+    - name: Report operation result
+      ansible.builtin.debug:
+        msg:
+          operation_id: "{{ orchestration.operation_id }}"
+          app_id: "{{ orchestration.app_id }}"
+          replica_index: "{{ orchestration.replica_index }}"
+          node_id: "{{ orchestration.node_id }}"
+          operation_type: "{{ orchestration.operation_type }}"
+          container_name: "{{ orchestration.container_name }}"

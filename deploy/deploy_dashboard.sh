@@ -113,6 +113,13 @@ deploy_vm() {
     run "$ssh_cmd 'chmod +x $DEPLOY_ROOT/scripts/$s'"
   done
 
+  # Copy Rust dashboard binary (preferred runtime)
+  run "$ssh_cmd 'mkdir -p $DEPLOY_ROOT/dashboard-rs/target/release'"
+  if [[ -f "$ROOT/dashboard-rs/target/release/fleet-dashboard" ]]; then
+    run "$scp_cmd $ROOT/dashboard-rs/target/release/fleet-dashboard $user@$host:$DEPLOY_ROOT/dashboard-rs/target/release/"
+    run "$ssh_cmd 'chmod +x $DEPLOY_ROOT/dashboard-rs/target/release/fleet-dashboard'"
+  fi
+
   # Copy secrets (neon envs + SSH key + known_hosts)
   for secret in neon-registry.env neon-monitoring.env neon-lease.env; do
     run "$scp_cmd $ROOT/secrets/$secret $user@$host:$DEPLOY_ROOT/secrets/"
@@ -216,6 +223,13 @@ if [[ $DRY_RUN -eq 1 ]]; then
   run "cd $DASHBOARD_NEXT && npm ci --no-audit --no-fund && npm run build"
 else
   (cd "$DASHBOARD_NEXT" && npm ci --no-audit --no-fund && npm run build)
+fi
+
+echo "Building Rust dashboard backend..."
+if [[ $DRY_RUN -eq 1 ]]; then
+  run "cd $ROOT/dashboard-rs && cargo build --release"
+else
+  (cd "$ROOT/dashboard-rs" && cargo build --release)
 fi
 if [[ $DRY_RUN -eq 0 && ! -f "$DASHBOARD_NEXT_OUT/index.html" ]]; then
   echo "Next.js export missing: $DASHBOARD_NEXT_OUT/index.html" >&2

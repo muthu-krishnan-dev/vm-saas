@@ -33,3 +33,8 @@ inventory/generated/
 inventory/group_vars/all/vault.yml
 session-*.md
 !inventory/group_vars/all/vault.example.yml
+# Playwright CLI output (may contain credentials)
+.playwright-cli/
+
+# Rust
+dashboard-rs/target/

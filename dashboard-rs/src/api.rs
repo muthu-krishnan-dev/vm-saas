@@ -1,0 +1,544 @@
+use std::collections::{BTreeMap, HashMap};
+
+use axum::{
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
+
+use crate::{auth, models::{LoginRequest, NodeRow, NodeView}, util::{clamp_limit, iso, now, parse_offset}, AppState};
+
+pub async fn healthz() -> impl IntoResponse { Json(json!({"ok": true})) }
+
+pub async fn api_not_found() -> impl IntoResponse {
+    (StatusCode::NOT_FOUND, Json(json!({"error":"not found"})))
+}
+
+pub async fn auth_status() -> impl IntoResponse {
+    Json(json!({"ok": true, "authenticated": true}))
+}
+
+pub async fn login(State(state): State<AppState>, headers: HeaderMap, Json(payload): Json<LoginRequest>) -> Response {
+    let username = payload.username.unwrap_or_default();
+    let password = payload.password.unwrap_or_default();
+    if state.auth.login_enabled && state.auth.username_matches(&username) && state.auth.verify_password(&password) {
+        let session_id = state.auth.create_session(&username);
+        let mut response = Json(json!({"ok": true, "username": username})).into_response();
+        response.headers_mut().insert(axum::http::header::SET_COOKIE, auth::session_cookie_header(&headers, Some(&session_id)).parse().unwrap());
+        return response;
+    }
+    (StatusCode::UNAUTHORIZED, Json(json!({"error":"invalid credentials"}))).into_response()
+}
+
+pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(raw) = headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok()) {
+        for part in raw.split(';') {
+            let mut it = part.trim().splitn(2, '=');
+            let k = it.next().unwrap_or("").trim();
+            let v = it.next().unwrap_or("").trim();
+            if k == "fleet_dashboard_session" {
+                state.auth.delete_session(v);
+            }
+        }
+    }
+    let mut response = Json(json!({"ok": true})).into_response();
+    response.headers_mut().insert(axum::http::header::SET_COOKIE, auth::session_cookie_header(&headers, None).parse().unwrap());
+    response
+}
+
+fn db_unavailable() -> Response {
+    (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":"database unavailable"}))).into_response()
+}
+
+pub async fn overview(State(state): State<AppState>) -> Response {
+    let (views_res, rot_res) = tokio::join!(build_node_views(&state), state.db.rotation_state());
+    match views_res {
+        Ok((views, leadership, _, _)) => {
+            let rotation = rot_res.ok().flatten();
+            Json(build_overview(&views, leadership, rotation.as_ref())).into_response()
+        }
+        Err(_) => db_unavailable(),
+    }
+}
+
+pub async fn nodes(State(state): State<AppState>) -> Response {
+    match build_node_views(&state).await {
+        Ok((views, leadership, _, nodes)) => {
+            let leader_node_id = holder_to_node_id(leadership.get("holder").and_then(|v| v.as_str()), &nodes);
+            Json(json!({
+                "generated_at": iso(Some(now())),
+                "stale_after_seconds": state.cfg.stale_after_seconds,
+                "leader_node_id": leader_node_id,
+                "nodes": views,
+            })).into_response()
+        }
+        Err(_) => db_unavailable(),
+    }
+}
+
+pub async fn leadership(State(state): State<AppState>, Query(q): Query<HashMap<String,String>>) -> Response {
+    let limit = clamp_limit(q.get("limit").cloned(), 50, 200);
+    match build_leadership_payload(&state, limit).await {
+        Ok(v) => Json(v).into_response(),
+        Err(_) => db_unavailable(),
+    }
+}
+
+pub async fn rotation(State(state): State<AppState>, Query(q): Query<HashMap<String,String>>) -> Response {
+    let limit = clamp_limit(q.get("limit").cloned(), 50, 200);
+    let offset = parse_offset(q.get("offset").cloned());
+    let state_row = match state.db.rotation_state().await { Ok(v) => v, Err(_) => return db_unavailable() };
+    let history_rows = match state.db.rotation_history(limit + 1, offset).await { Ok(v) => v, Err(_) => return db_unavailable() };
+    let mut history: Vec<Value> = history_rows.iter().map(public_history_row).collect();
+    let has_more = (history.len() as i64) > limit;
+    history.truncate(limit as usize);
+    Json(json!({
+        "generated_at": iso(Some(now())),
+        "state": rotation_summary(state_row.as_ref()),
+        "history": history,
+        "has_more": has_more,
+    })).into_response()
+}
+
+pub async fn recovery(State(state): State<AppState>, Query(q): Query<HashMap<String,String>>) -> Response {
+    let limit = clamp_limit(q.get("limit").cloned(), 50, 200);
+    let counts = match state.db.recovery_counts().await { Ok(v) => v, Err(_) => return db_unavailable() };
+    let jobs = match state.db.recovery_jobs(limit).await { Ok(v) => v, Err(_) => return db_unavailable() };
+    let jobs_json: Vec<Value> = jobs.into_iter().map(|j| json!({
+        "job_id": j.try_get::<_, uuid::Uuid>("job_id").ok().map(|v| v.to_string()),
+        "node_id": j.try_get::<_, String>("node_id").ok(),
+        "job_type": j.try_get::<_, String>("job_type").ok(),
+        "status": j.try_get::<_, String>("status").ok(),
+        "priority": j.try_get::<_, i32>("priority").ok(),
+        "reason": j.try_get::<_, String>("reason").ok(),
+        "attempts": j.try_get::<_, i32>("attempts").ok(),
+        "claimed_by": j.try_get::<_, String>("claimed_by").ok(),
+        "last_error": j.try_get::<_, Option<String>>("last_error").ok().flatten(),
+        "created_at": iso(j.try_get::<_, DateTime<Utc>>("created_at").ok()),
+        "updated_at": iso(j.try_get::<_, DateTime<Utc>>("updated_at").ok()),
+        "started_at": iso(j.try_get::<_, DateTime<Utc>>("started_at").ok()),
+        "finished_at": iso(j.try_get::<_, DateTime<Utc>>("finished_at").ok()),
+    })).collect();
+    let n = |k: &str| counts.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
+    Json(json!({
+        "generated_at": iso(Some(now())),
+        "counts": {
+            "PENDING": n("PENDING"),
+            "CLAIMED": n("CLAIMED"),
+            "RUNNING": n("RUNNING"),
+            "SUCCEEDED": n("SUCCEEDED"),
+            "FAILED": n("FAILED"),
+            "CANCELLED": n("CANCELLED"),
+        },
+        "jobs": jobs_json,
+        "read_only": true,
+    })).into_response()
+}
+
+pub async fn monitoring(State(state): State<AppState>, Query(q): Query<HashMap<String,String>>) -> Response {
+    let limit = clamp_limit(q.get("limit").cloned(), 50, 200);
+    let node_filter = q.get("node_id").cloned().filter(|s| !s.is_empty());
+    // 2 DB round-trips max: (registry+monitoring latest in parallel) + one observations query
+    let (views_res, obs_res, events_res) = tokio::join!(
+        build_node_views(&state),
+        state.db.observations_for_nodes(node_filter.as_deref(), 200),
+        state.db.monitoring_events(limit)
+    );
+    let (views, _, _, _) = match views_res { Ok(v) => v, Err(_) => return db_unavailable() };
+    let obs_rows = match obs_res { Ok(v) => v, Err(_) => return db_unavailable() };
+    let mut by_node: BTreeMap<String, Vec<crate::models::HealthRow>> = BTreeMap::new();
+    for o in obs_rows { by_node.entry(o.node_id.clone()).or_default().push(o); }
+    let node_ids: Vec<String> = if let Some(n) = node_filter { vec![n] } else { views.iter().map(|v| v.base.node_id.clone()).collect() };
+    let mut recent: Vec<Value> = Vec::new();
+    let mut gaps: BTreeMap<String, Value> = BTreeMap::new();
+    let mut series: BTreeMap<String, Value> = BTreeMap::new();
+    for node_id in &node_ids {
+        let obs = by_node.get(node_id).cloned().unwrap_or_default();
+        series.insert(node_id.clone(), metric_series(&obs));
+        gaps.insert(node_id.clone(), json!(detect_gaps(&obs, 7200, 10)));
+        for o in &obs {
+            recent.push(json!({
+                "node_id": node_id,
+                "health_state": o.health_state,
+                "ssh_state": o.ssh_state,
+                "runtime_state": o.runtime_state,
+                "failure_category": o.failure_category,
+                "observed_at": iso(o.observed_at),
+                "metrics": public_metrics(&o.metrics),
+            }));
+        }
+    }
+    recent.sort_by(|a,b| b.get("observed_at").and_then(|v|v.as_str()).cmp(&a.get("observed_at").and_then(|v|v.as_str())));
+    recent.truncate(limit as usize);
+    let failures: Vec<Value> = views.iter().filter(|v| {
+        matches!(v.health_state.as_deref(), Some("UNAVAILABLE"|"SUSPECT"|"UNKNOWN"|"WAKE_PENDING"|"RESUMING")) || v.consecutive_failures.unwrap_or(0) > 0
+    }).map(|v| json!({
+        "node_id": v.base.node_id, "health_state": v.health_state, "failure_category": v.failure_category,
+        "failure_detail": v.failure_detail, "ssh_state": v.ssh_state, "consecutive_failures": v.consecutive_failures,
+        "observed_at": v.observed_at, "stale": v.stale,
+    })).collect();
+    let events = match events_res { Ok(v) => v, Err(_) => return db_unavailable() };
+    let events_json: Vec<Value> = events.into_iter().map(|e| json!({
+        "node_id": e.try_get::<_, String>("node_id").ok(),
+        "previous_health": e.try_get::<_, Option<String>>("previous_health").ok().flatten(),
+        "new_health": e.try_get::<_, Option<String>>("new_health").ok().flatten(),
+        "failure_category": e.try_get::<_, Option<String>>("failure_category").ok().flatten(),
+        "occurred_at": iso(e.try_get::<_, DateTime<Utc>>("occurred_at").ok()),
+    })).collect();
+    Json(json!({
+        "generated_at": iso(Some(now())),
+        "observations": recent,
+        "failures": failures,
+        "events": events_json,
+        "metrics_series": series,
+        "monitoring_gaps": gaps,
+        "notes": "CPU/memory trends are plotted only from metric keys actually stored in observations; no-probe cycles store guest_evidence only.",
+    })).into_response()
+}
+
+pub async fn node_observations(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<HashMap<String,String>>) -> Response {
+    if id.is_empty() || id.contains('/') { return (StatusCode::NOT_FOUND, Json(json!({"error":"not found"}))).into_response(); }
+    let limit = clamp_limit(q.get("limit").cloned(), 50, 200);
+    let obs = match state.db.observations(&id, limit).await { Ok(v) => v, Err(_) => return db_unavailable() };
+    let observations: Vec<Value> = obs.iter().map(|o| json!({
+        "health_state": o.health_state,
+        "ssh_state": o.ssh_state,
+        "runtime_state": o.runtime_state,
+        "failure_category": o.failure_category,
+        "observed_at": iso(o.observed_at),
+        "metrics": public_metrics(&o.metrics),
+    })).collect();
+    Json(json!({
+        "node_id": id,
+        "observations": observations,
+        "metrics_series": metric_series(&obs),
+        "monitoring_gaps": detect_gaps(&obs, 7200, 10),
+    })).into_response()
+}
+
+async fn build_node_views(state: &AppState) -> Result<(Vec<NodeView>, Value, Option<Value>, Vec<NodeRow>), String> {
+    let (nodes_res, latest_res, lease_res) = tokio::join!(
+        state.db.nodes(),
+        state.db.latest_health(),
+        state.db.leadership_lease("controller"),
+    );
+    let nodes = nodes_res?;
+    let latest = latest_res?;
+    let lease = lease_res.ok().flatten();
+    let peers = crate::db::local_tailscale_status();
+    let leadership = leadership_json(lease.as_ref());
+    let leader_node_id = holder_to_node_id(leadership.get("holder").and_then(|v| v.as_str()), &nodes);
+
+    let mut views = Vec::new();
+    for n in &nodes {
+        let base = n.public();
+        let row = latest.get(&base.node_id);
+        let (stale, age) = freshness(row, now(), 900);
+        let peer = peers.get(&n.node_id)
+            .or_else(|| n.tailscale_name.as_ref().and_then(|d| peers.get(d)))
+            .or_else(|| n.display_name.as_ref().and_then(|d| peers.get(d)))
+            .or_else(|| n.display_name.as_ref().and_then(|d| peers.get(d.strip_prefix("instabox-").unwrap_or(d))));
+        let metrics = row.map(|r| r.metrics.clone()).unwrap_or_else(|| json!({}));
+        let mem_pct = metrics.get("memory_used_pct").and_then(|v| v.as_f64()).or_else(|| {
+            let t = metrics.get("memory_total_mb").and_then(|v| v.as_f64());
+            let u = metrics.get("memory_used_mb").and_then(|v| v.as_f64());
+            match (t,u) { (Some(t), Some(u)) if t>0.0 => Some(((100.0*u/t)*100.0).round()/100.0), _ => None }
+        });
+        let root_pct = metrics.get("root_use_pct").and_then(|v| {
+            if let Some(n) = v.as_f64() { Some(n) }
+            else { v.as_str().and_then(|s| s.trim_end_matches('%').parse::<f64>().ok()) }
+        });
+        let role = if leader_node_id.as_deref() == Some(&base.node_id) && leadership.get("leader_active").and_then(|v| v.as_bool()).unwrap_or(false) {
+            "controller".to_string()
+        } else { "standby".to_string() };
+        views.push(NodeView {
+            role,
+            health_state: row.and_then(|r| r.health_state.clone()),
+            provider_state: row.and_then(|r| r.provider_state.clone()),
+            ssh_state: row.and_then(|r| r.ssh_state.clone()),
+            runtime_state: row.and_then(|r| r.runtime_state.clone()),
+            failure_category: row.and_then(|r| r.failure_category.clone()),
+            failure_detail: row.and_then(|r| r.failure_detail.clone()),
+            consecutive_failures: row.map(|r| r.consecutive_failures),
+            evidence: evidence_kind(row),
+            stale,
+            evidence_age_seconds: age,
+            observed_at: iso(row.and_then(|r| r.observed_at)),
+            last_success_at: iso(row.and_then(|r| r.last_success_at)),
+            tailscale_ip: peer.and_then(|p| p.ips.first().cloned()),
+            tailscale_online: peer.map(|p| p.online),
+            memory_used_pct: mem_pct,
+            load1: metrics.get("load1").and_then(|v| v.as_f64()),
+            root_use_pct: root_pct,
+            docker_server_version: metrics.get("docker_server_version").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            container_count: metrics.get("container_count").and_then(|v| v.as_i64()),
+            base,
+        });
+    }
+    Ok((views, leadership, None, nodes.clone()))
+}
+
+fn build_overview(views: &[NodeView], leadership: Value, rotation: Option<&tokio_postgres::Row>) -> Value {
+    let counts = summarize(views);
+    let leader_node = views.iter().find(|v| v.role == "controller").map(|v| v.base.node_id.clone());
+    let observed: Vec<String> = views.iter().filter_map(|v| v.observed_at.clone()).collect();
+    let last_successful_cycle_at = observed.iter().max().cloned();
+    let ready = views.iter().filter(|v| !v.stale).count();
+    json!({
+        "generated_at": iso(Some(now())),
+        "counts": counts,
+        "leader": {
+            "holder": leadership.get("holder"),
+            "node_id": leader_node,
+            "active": leadership.get("leader_active").and_then(|v| v.as_bool()).unwrap_or(false),
+            "generation": leadership.get("generation"),
+            "expires_at": leadership.get("expires_at"),
+            "lease_renewed_at": leadership.get("lease_renewed_at"),
+        },
+        "rotation": rotation_summary(rotation),
+        "last_successful_cycle_at": last_successful_cycle_at,
+        "fresh_nodes": ready,
+    })
+}
+
+async fn build_leadership_payload(state: &AppState, history_limit: i64) -> Result<Value, String> {
+    let (nodes_res, lease_res, rotation_res, history_res) = tokio::join!(
+        state.db.nodes(),
+        state.db.leadership_lease("controller"),
+        state.db.rotation_state(),
+        state.db.rotation_history(history_limit, 0)
+    );
+    let nodes = nodes_res?;
+    let lease = lease_res?;
+    let rotation = rotation_res?;
+    let history_rows = history_res?;
+    let leadership = leadership_json(lease.as_ref());
+    let leader_node_id = holder_to_node_id(leadership.get("holder").and_then(|v| v.as_str()), &nodes);
+    let history: Vec<Value> = history_rows.iter().map(public_history_row).collect();
+    let timeline = leadership_timeline(&history_rows, leader_node_id.as_deref().filter(|_| leadership.get("leader_active").and_then(|v|v.as_bool()).unwrap_or(false)), iso(lease.as_ref().and_then(|r| r.try_get::<_, DateTime<Utc>>("acquired_at").ok())), now());
+    Ok(json!({
+        "generated_at": iso(Some(now())),
+        "leader": {
+            "holder": leadership.get("holder"),
+            "node_id": leader_node_id,
+            "active": leadership.get("leader_active").and_then(|v| v.as_bool()).unwrap_or(false),
+            "generation": leadership.get("generation"),
+            "expires_at": leadership.get("expires_at"),
+            "acquired_at": iso(lease.as_ref().and_then(|r| r.try_get::<_, DateTime<Utc>>("acquired_at").ok())),
+            "renewed_at": iso(lease.as_ref().and_then(|r| r.try_get::<_, DateTime<Utc>>("renewed_at").ok())),
+            "effective_state": lease.as_ref().and_then(|r| r.try_get::<_, String>("state").ok()),
+        },
+        "rotation": rotation_summary(rotation.as_ref()),
+        "history": history,
+        "timeline": timeline,
+    }))
+}
+
+fn leadership_json(row: Option<&tokio_postgres::Row>) -> Value {
+    let Some(r) = row else { return json!({"leader_active": false, "holder": null, "generation": null, "expires_at": null, "lease_renewed_at": null, "lease": null}); };
+    let state: String = r.try_get("state").unwrap_or_default();
+    let expires_at: Option<DateTime<Utc>> = r.try_get("expires_at").ok();
+    let renewed_at: Option<DateTime<Utc>> = r.try_get("renewed_at").ok();
+    let acquired_at: Option<DateTime<Utc>> = r.try_get("acquired_at").ok();
+    let holder: Option<String> = r.try_get("owner").ok();
+    let generation: Option<i64> = r.try_get("generation").ok();
+    let active = state == "active" && expires_at.map(|e| e > now()).unwrap_or(false);
+    json!({
+        "leader_active": active,
+        "holder": if active { holder.clone() } else { None::<String> },
+        "generation": if active { generation } else { None },
+        "expires_at": if active { iso(expires_at) } else { None },
+        "lease_renewed_at": iso(renewed_at),
+        "lease": {
+            "acquired_at": iso(acquired_at),
+            "renewed_at": iso(renewed_at),
+            "expires_at": iso(expires_at),
+            "effective_state": if active { "active" } else { "expired" },
+            "owner": holder,
+            "generation": generation,
+        }
+    })
+}
+
+fn holder_to_node_id(holder: Option<&str>, nodes: &[NodeRow]) -> Option<String> {
+    let holder = holder?.trim();
+    if holder.is_empty() { return None; }
+    let names = [holder.to_string(), holder.strip_prefix("instabox-").unwrap_or(holder).to_string()];
+    for node in nodes {
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(v) = node.metadata.get("instabox_name").and_then(|v| v.as_str()) { candidates.push(v.to_string()); }
+        if let Some(v) = node.metadata.get("instabox_id").and_then(|v| v.as_str()) { candidates.push(v.to_string()); }
+        candidates.push(node.node_id.clone());
+        if let Some(v) = &node.display_name { candidates.push(v.clone()); }
+        let mut expanded = candidates.clone();
+        for c in &candidates { expanded.push(c.strip_prefix("instabox-").unwrap_or(c).to_string()); }
+        if names.iter().any(|n| expanded.iter().any(|c| c == n)) { return Some(node.node_id.clone()); }
+    }
+    None
+}
+
+fn freshness(row: Option<&crate::models::HealthRow>, now: DateTime<Utc>, stale_after: i64) -> (bool, Option<i64>) {
+    let Some(r) = row else { return (false, None); };
+    let Some(observed) = r.observed_at else { return (false, None); };
+    let age = (now - observed).num_seconds();
+    (age <= stale_after, Some(age))
+}
+
+fn evidence_kind(row: Option<&crate::models::HealthRow>) -> String {
+    let Some(r) = row else { return "none".into(); };
+    match r.ssh_state.as_deref() {
+        Some("ok") => "verified-ssh".into(),
+        Some("not_applicable") => "local".into(),
+        Some("skipped") => "inferred-tailscale".into(),
+        Some(other) => format!("probe-{other}"),
+        None => "probe-unknown".into(),
+    }
+}
+
+fn bucket(health: Option<&str>) -> &'static str {
+    match health {
+        Some("AVAILABLE") | Some("BUSY") => "available",
+        Some("UNAVAILABLE") | Some("SUSPECT") => "unavailable",
+        Some("DISABLED") | Some("MAINTENANCE") => "disabled",
+        _ => "sleeping_unknown",
+    }
+}
+
+fn summarize(views: &[NodeView]) -> Value {
+    let mut available=0i64; let mut unavailable=0i64; let mut sleeping_unknown=0i64; let mut disabled=0i64; let mut stale=0i64;
+    let mut awake_verified=0i64; let mut awake_inferred=0i64;
+    for v in views {
+        match bucket(v.health_state.as_deref()) { "available" => available+=1, "unavailable" => unavailable+=1, "disabled" => disabled+=1, _ => sleeping_unknown+=1 }
+        if v.stale { stale += 1; }
+        else if bucket(v.health_state.as_deref()) == "available" {
+            if v.evidence == "verified-ssh" || v.evidence == "local" { awake_verified += 1; } else { awake_inferred += 1; }
+        }
+    }
+    json!({
+        "total": views.len(),
+        "available": available,
+        "unavailable": unavailable,
+        "sleeping_unknown": sleeping_unknown,
+        "disabled": disabled,
+        "stale": stale,
+        "awake_verified": awake_verified,
+        "awake_inferred": awake_inferred,
+        "awake_total_fresh": awake_verified + awake_inferred,
+    })
+}
+
+fn metric_series(obs: &[crate::models::HealthRow]) -> Value {
+    let mut mem: Vec<Value> = Vec::new();
+    let mut load: Vec<Value> = Vec::new();
+    let mut root: Vec<Value> = Vec::new();
+    for o in obs.iter().rev() {
+        let t = iso(o.observed_at);
+        let m = o.metrics.as_object();
+        if let Some(m) = m {
+            let total = m.get("memory_total_mb").and_then(|v| v.as_f64());
+            let used = m.get("memory_used_mb").and_then(|v| v.as_f64());
+            if let (Some(total), Some(used)) = (total, used) {
+                if total > 0.0 { mem.push(json!({"t": t, "v": ((100.0*used/total)*100.0).round()/100.0})); }
+            }
+            if let Some(v) = m.get("load1").and_then(|v| v.as_f64()) { load.push(json!({"t": t, "v": v})); }
+            if let Some(v) = m.get("root_use_pct") {
+                let n = v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim_end_matches('%').parse::<f64>().ok()));
+                if let Some(n) = n { root.push(json!({"t": t, "v": n})); }
+            }
+        }
+    }
+    for v in [&mut mem, &mut load, &mut root] { if v.len() > 200 { let start = v.len()-200; *v = v[start..].to_vec(); } }
+    json!({"memory_used_pct": mem, "load1": load, "root_use_pct": root})
+}
+
+fn detect_gaps(obs: &[crate::models::HealthRow], threshold_seconds: i64, limit: usize) -> Vec<Value> {
+    let mut points: Vec<DateTime<Utc>> = obs.iter().filter_map(|o| o.observed_at).collect();
+    points.sort();
+    let mut gaps = Vec::new();
+    for pair in points.windows(2) {
+        let seconds = (pair[1]-pair[0]).num_seconds();
+        if seconds > threshold_seconds {
+            gaps.push(json!({"start": iso(Some(pair[0])), "end": iso(Some(pair[1])), "gap_seconds": seconds}));
+        }
+    }
+    if gaps.len() > limit { gaps = gaps[gaps.len()-limit..].to_vec(); }
+    gaps
+}
+
+fn public_metrics(metrics: &Value) -> Value {
+    let Some(m) = metrics.as_object() else { return json!({}); };
+    let keep = ["load1","memory_total_mb","memory_used_mb","root_use_pct","root_fs","docker_server_version","runtime_detail","guest_evidence","container_count","wake_outcome"];
+    let mut out = serde_json::Map::new();
+    for k in keep { if let Some(v) = m.get(k) { out.insert(k.to_string(), v.clone()); } }
+    Value::Object(out)
+}
+
+fn rotation_summary(row: Option<&tokio_postgres::Row>) -> Value {
+    let Some(r) = row else { return json!({"state": null}); };
+    json!({
+        "state": r.try_get::<_, String>("state").ok(),
+        "current_controller": r.try_get::<_, Option<String>>("current_controller").ok().flatten(),
+        "next_candidate": r.try_get::<_, Option<String>>("next_candidate").ok().flatten(),
+        "next_handover_at": iso(r.try_get::<_, DateTime<Utc>>("next_handover_at").ok()),
+        "leadership_generation": r.try_get::<_, Option<i64>>("leadership_generation").ok().flatten(),
+        "last_candidate": r.try_get::<_, Option<String>>("last_candidate").ok().flatten(),
+        "last_candidate_failed_at": iso(r.try_get::<_, DateTime<Utc>>("last_candidate_failed_at").ok()),
+        "min_interval_seconds": r.try_get::<_, Option<i32>>("min_interval_seconds").ok().flatten(),
+        "max_interval_seconds": r.try_get::<_, Option<i32>>("max_interval_seconds").ok().flatten(),
+        "wake_policy": r.try_get::<_, Option<String>>("wake_policy").ok().flatten(),
+        "updated_at": iso(r.try_get::<_, DateTime<Utc>>("updated_at").ok()),
+    })
+}
+
+fn public_history_row(r: &tokio_postgres::Row) -> Value {
+    let detail: Value = r.try_get("detail").unwrap_or_else(|_| json!({}));
+    let actual = detail.get("actual_controller").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let new_holder = detail.get("new_holder").and_then(|v| v.as_str()).map(|s| s.to_string());
+    json!({
+        "id": r.try_get::<_, i64>("id").ok(),
+        "occurred_at": iso(r.try_get::<_, DateTime<Utc>>("occurred_at").ok()),
+        "from_controller": r.try_get::<_, Option<String>>("from_controller").ok().flatten(),
+        "to_candidate": r.try_get::<_, Option<String>>("to_candidate").ok().flatten(),
+        "actual_controller": actual,
+        "new_holder": new_holder,
+        "outcome": r.try_get::<_, String>("outcome").ok(),
+        "generation_before": r.try_get::<_, Option<i64>>("leadership_generation_before").ok().flatten(),
+        "generation_after": r.try_get::<_, Option<i64>>("leadership_generation_after").ok().flatten(),
+        "wake_attempted": r.try_get::<_, bool>("wake_attempted").unwrap_or(false),
+    })
+}
+
+fn leadership_timeline(history_rows: &[tokio_postgres::Row], current_node_id: Option<&str>, current_since: Option<String>, _now: DateTime<Utc>) -> Vec<Value> {
+    let mut succeeded: Vec<&tokio_postgres::Row> = history_rows.iter().filter(|r| r.try_get::<_, String>("outcome").ok().as_deref() == Some("succeeded")).collect();
+    succeeded.reverse(); // oldest -> newest
+    let mut segments: Vec<Value> = Vec::new();
+    for idx in 0..succeeded.len() {
+        let entry = succeeded[idx];
+        let detail: Value = entry.try_get("detail").unwrap_or_else(|_| json!({}));
+        let node_id = detail.get("actual_controller").and_then(|v| v.as_str()).map(|s| s.to_string())
+            .or_else(|| entry.try_get::<_, Option<String>>("to_candidate").ok().flatten());
+        let end = if idx + 1 < succeeded.len() { iso(succeeded[idx+1].try_get::<_, DateTime<Utc>>("occurred_at").ok()) } else { None };
+        segments.push(json!({
+            "node_id": node_id,
+            "start": iso(entry.try_get::<_, DateTime<Utc>>("occurred_at").ok()),
+            "end": end,
+            "generation_after": entry.try_get::<_, Option<i64>>("leadership_generation_after").ok().flatten(),
+            "current": false,
+        }));
+    }
+    if let Some(cur) = current_node_id {
+        let start = current_since;
+        let last_matches = segments.last().and_then(|s| s.get("node_id")).and_then(|v| v.as_str()) == Some(cur);
+        if last_matches {
+            if let Some(last) = segments.last_mut() { last["end"] = Value::Null; last["current"] = Value::Bool(true); }
+        } else {
+            segments.push(json!({"node_id": cur, "start": start, "end": null, "generation_after": null, "current": true}));
+        }
+    } else if let Some(last) = segments.last_mut() {
+        last["current"] = Value::Bool(false);
+    }
+    segments
+}
