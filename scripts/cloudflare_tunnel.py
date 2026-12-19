@@ -30,7 +30,8 @@ def should_run(holder: str | None, hostname: str) -> bool:
 
 
 def load_envs() -> None:
-    for name in ("neon-registry.env", "neon-monitoring.env", "neon-lease.env"):
+    for name in ("neon-registry.env", "neon-monitoring.env", "neon-lease.env",
+                 "cloudflare-tunnel.env"):
         path = ROOT / "secrets" / name
         if not path.exists():
             continue
@@ -93,6 +94,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--control-db-url-env", default=leadership_mod.DEFAULT_DB_URL_ENV)
     args = parser.parse_args(argv)
 
+    if not args.token:
+        args.token = os.environ.get("CLOUDFLARE_TUNNEL_TOKEN", "")
     if not args.token and not (args.credentials_file and args.tunnel_id):
         parser.error("Provide --token OR --credentials-file with --tunnel-id")
 
