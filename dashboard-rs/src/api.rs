@@ -90,8 +90,12 @@ pub async fn leadership(State(state): State<AppState>, Query(q): Query<HashMap<S
 pub async fn rotation(State(state): State<AppState>, Query(q): Query<HashMap<String,String>>) -> Response {
     let limit = clamp_limit(q.get("limit").cloned(), 50, 200);
     let offset = parse_offset(q.get("offset").cloned());
-    let state_row = match state.db.rotation_state().await { Ok(v) => v, Err(_) => return db_unavailable() };
-    let history_rows = match state.db.rotation_history(limit + 1, offset).await { Ok(v) => v, Err(_) => return db_unavailable() };
+    let (state_res, history_res) = tokio::join!(
+        state.db.rotation_state(),
+        state.db.rotation_history(limit + 1, offset)
+    );
+    let state_row = match state_res { Ok(v) => v, Err(_) => return db_unavailable() };
+    let history_rows = match history_res { Ok(v) => v, Err(_) => return db_unavailable() };
     let mut history: Vec<Value> = history_rows.iter().map(public_history_row).collect();
     let has_more = (history.len() as i64) > limit;
     history.truncate(limit as usize);
@@ -105,8 +109,12 @@ pub async fn rotation(State(state): State<AppState>, Query(q): Query<HashMap<Str
 
 pub async fn recovery(State(state): State<AppState>, Query(q): Query<HashMap<String,String>>) -> Response {
     let limit = clamp_limit(q.get("limit").cloned(), 50, 200);
-    let counts = match state.db.recovery_counts().await { Ok(v) => v, Err(_) => return db_unavailable() };
-    let jobs = match state.db.recovery_jobs(limit).await { Ok(v) => v, Err(_) => return db_unavailable() };
+    let (counts_res, jobs_res) = tokio::join!(
+        state.db.recovery_counts(),
+        state.db.recovery_jobs(limit)
+    );
+    let counts = match counts_res { Ok(v) => v, Err(_) => return db_unavailable() };
+    let jobs = match jobs_res { Ok(v) => v, Err(_) => return db_unavailable() };
     let jobs_json: Vec<Value> = jobs.into_iter().map(|j| json!({
         "job_id": j.try_get::<_, uuid::Uuid>("job_id").ok().map(|v| v.to_string()),
         "node_id": j.try_get::<_, String>("node_id").ok(),
