@@ -227,6 +227,171 @@ pub async fn node_observations(State(state): State<AppState>, Path(id): Path<Str
     })).into_response()
 }
 
+fn redact_application_spec(spec: &Value) -> Value {
+    match spec {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if k == "environment" || k == "secretRefs" {
+                    continue;
+                }
+                out.insert(k.clone(), v.clone());
+            }
+            if let Some(env_keys) = spec.get("environment").and_then(|v| v.as_object()) {
+                out.insert("environmentKeys".to_string(), Value::Array(env_keys.keys().map(|k| Value::String(k.clone())).collect()));
+            }
+            if let Some(secret_keys) = spec.get("secretRefs").and_then(|v| v.as_object()) {
+                out.insert("secretRefKeys".to_string(), Value::Array(secret_keys.keys().map(|k| Value::String(k.clone())).collect()));
+            }
+            Value::Object(out)
+        }
+        _ => json!({}),
+    }
+}
+
+pub async fn applications(State(state): State<AppState>, Query(q): Query<HashMap<String,String>>) -> Response {
+    let limit = clamp_limit(q.get("limit").cloned(), 50, 200);
+    let offset = parse_offset(q.get("offset").cloned());
+    match state.db.applications(limit, offset).await {
+        Ok(rows) => {
+            let items: Vec<Value> = rows.into_iter().map(|r| {
+                let spec: Value = r.try_get::<_, Value>("spec").unwrap_or_else(|_| json!({}));
+                let desired_state: String = r.try_get::<_, String>("desired_state").unwrap_or_default();
+                json!({
+                    "appId": r.try_get::<_, uuid::Uuid>("app_id").ok().map(|v| v.to_string()).unwrap_or_default(),
+                    "environment": r.try_get::<_, String>("environment").unwrap_or_default(),
+                    "name": r.try_get::<_, String>("name").unwrap_or_default(),
+                    "description": r.try_get::<_, String>("description").unwrap_or_default(),
+                    "appType": r.try_get::<_, String>("app_type").unwrap_or_default(),
+                    "image": r.try_get::<_, String>("image").unwrap_or_default(),
+                    "spec": redact_application_spec(&spec),
+                    "desiredState": desired_state,
+                    "configVersion": r.try_get::<_, i64>("config_version").unwrap_or(0),
+                    "createdAt": iso(r.try_get::<_, DateTime<Utc>>("created_at").ok()),
+                    "updatedAt": iso(r.try_get::<_, DateTime<Utc>>("updated_at").ok()),
+                    "deletedAt": iso(r.try_get::<_, Option<DateTime<Utc>>>("deleted_at").ok().flatten()),
+                })
+            }).collect();
+            Json(json!({"generated_at": iso(Some(now())), "applications": items, "count": items.len()})).into_response()
+        }
+        Err(_) => db_unavailable(),
+    }
+}
+
+pub async fn application_by_id(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    if id.is_empty() || id.contains('/') {
+        return (StatusCode::NOT_FOUND, Json(json!({"error":"not found"}))).into_response();
+    }
+    match state.db.application_by_id(&id).await {
+        Ok(Some(row)) => {
+            let spec: Value = row.try_get::<_, Value>("spec").unwrap_or_else(|_| json!({}));
+            let placements = match state.db.application_placements(&id).await {
+                Ok(rows) => {
+                    rows.into_iter().map(|r| {
+                        json!({
+                            "placementId": r.try_get::<_, uuid::Uuid>("placement_id").ok().map(|v| v.to_string()).unwrap_or_default(),
+                            "appId": r.try_get::<_, uuid::Uuid>("app_id").ok().map(|v| v.to_string()).unwrap_or_default(),
+                            "replicaIndex": r.try_get::<_, i32>("replica_index").unwrap_or(0),
+                            "nodeId": r.try_get::<_, String>("node_id").unwrap_or_default(),
+                            "placementMode": r.try_get::<_, String>("placement_mode").unwrap_or_default(),
+                            "actualState": r.try_get::<_, String>("actual_state").unwrap_or_default(),
+                            "createdAt": iso(r.try_get::<_, DateTime<Utc>>("created_at").ok()),
+                            "updatedAt": iso(r.try_get::<_, DateTime<Utc>>("updated_at").ok()),
+                        })
+                    }).collect::<Vec<_>>()
+                }
+                Err(_) => Vec::new(),
+            };
+            Json(json!({
+                "appId": row.try_get::<_, uuid::Uuid>("app_id").ok().map(|v| v.to_string()).unwrap_or_default(),
+                "environment": row.try_get::<_, String>("environment").unwrap_or_default(),
+                "name": row.try_get::<_, String>("name").unwrap_or_default(),
+                "description": row.try_get::<_, String>("description").unwrap_or_default(),
+                "appType": row.try_get::<_, String>("app_type").unwrap_or_default(),
+                "image": row.try_get::<_, String>("image").unwrap_or_default(),
+                "spec": redact_application_spec(&spec),
+                "desiredState": row.try_get::<_, String>("desired_state").unwrap_or_default(),
+                "configVersion": row.try_get::<_, i64>("config_version").unwrap_or(0),
+                "createdAt": iso(row.try_get::<_, DateTime<Utc>>("created_at").ok()),
+                "updatedAt": iso(row.try_get::<_, DateTime<Utc>>("updated_at").ok()),
+                "deletedAt": iso(row.try_get::<_, Option<DateTime<Utc>>>("deleted_at").ok().flatten()),
+                "placements": placements,
+            })).into_response()
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({"error":"application not found"}))).into_response(),
+        Err(_) => db_unavailable(),
+    }
+}
+
+pub async fn application_operations(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<HashMap<String,String>>) -> Response {
+    if id.is_empty() || id.contains('/') {
+        return (StatusCode::NOT_FOUND, Json(json!({"error":"not found"}))).into_response();
+    }
+    let limit = clamp_limit(q.get("limit").cloned(), 50, 200);
+    match state.db.deployment_operations(Some(&id), None, limit).await {
+        Ok(rows) => {
+            let items: Vec<Value> = rows.into_iter().map(|r| {
+                let payload: Value = r.try_get::<_, Value>("payload").unwrap_or_else(|_| json!({}));
+                json!({
+                    "operationId": r.try_get::<_, uuid::Uuid>("operation_id").ok().map(|v| v.to_string()).unwrap_or_default(),
+                    "appId": r.try_get::<_, uuid::Uuid>("app_id").ok().map(|v| v.to_string()).unwrap_or_default(),
+                    "replicaIndex": r.try_get::<_, i32>("replica_index").unwrap_or(0),
+                    "nodeId": r.try_get::<_, String>("node_id").unwrap_or_default(),
+                    "operationType": r.try_get::<_, String>("operation_type").unwrap_or_default(),
+                    "status": r.try_get::<_, String>("status").unwrap_or_default(),
+                    "priority": r.try_get::<_, i32>("priority").unwrap_or(0),
+                    "idempotencyKey": r.try_get::<_, String>("idempotency_key").unwrap_or_default(),
+                    "configHash": r.try_get::<_, String>("config_hash").unwrap_or_default(),
+                    "payload": payload,
+                    "claimedBy": r.try_get::<_, Option<String>>("claimed_by").ok().flatten(),
+                    "claimExpiresAt": iso(r.try_get::<_, Option<DateTime<Utc>>>("claim_expires_at").ok().flatten()),
+                    "attempts": r.try_get::<_, i32>("attempts").unwrap_or(0),
+                    "requestedBy": r.try_get::<_, Option<String>>("requested_by").ok().flatten(),
+                    "lastError": r.try_get::<_, Option<String>>("last_error").ok().flatten(),
+                    "result": r.try_get::<_, Option<Value>>("result").ok().flatten().unwrap_or(Value::Null),
+                    "createdAt": iso(r.try_get::<_, DateTime<Utc>>("created_at").ok()),
+                    "updatedAt": iso(r.try_get::<_, DateTime<Utc>>("updated_at").ok()),
+                    "startedAt": iso(r.try_get::<_, Option<DateTime<Utc>>>("started_at").ok().flatten()),
+                    "finishedAt": iso(r.try_get::<_, Option<DateTime<Utc>>>("finished_at").ok().flatten()),
+                })
+            }).collect();
+            Json(json!({"generated_at": iso(Some(now())), "operations": items, "count": items.len()})).into_response()
+        }
+        Err(_) => db_unavailable(),
+    }
+}
+
+pub async fn application_observations_api(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    if id.is_empty() || id.contains('/') {
+        return (StatusCode::NOT_FOUND, Json(json!({"error":"not found"}))).into_response();
+    }
+    match state.db.application_observations(&id).await {
+        Ok(rows) => {
+            let items: Vec<Value> = rows.into_iter().map(|r| {
+                let resource_usage: Value = r.try_get::<_, Value>("resource_usage").unwrap_or_else(|_| json!({}));
+                let detail: Value = r.try_get::<_, Value>("detail").unwrap_or_else(|_| json!({}));
+                json!({
+                    "observationId": r.try_get::<_, i64>("observation_id").ok(),
+                    "appId": r.try_get::<_, uuid::Uuid>("app_id").ok().map(|v| v.to_string()).unwrap_or_default(),
+                    "replicaIndex": r.try_get::<_, i32>("replica_index").unwrap_or(0),
+                    "nodeId": r.try_get::<_, String>("node_id").unwrap_or_default(),
+                    "actualState": r.try_get::<_, String>("actual_state").unwrap_or_default(),
+                    "healthState": r.try_get::<_, String>("health_state").unwrap_or_default(),
+                    "configHash": r.try_get::<_, Option<String>>("config_hash").ok().flatten(),
+                    "imageDigest": r.try_get::<_, Option<String>>("image_digest").ok().flatten(),
+                    "resourceUsage": resource_usage,
+                    "detail": detail,
+                    "observedAt": iso(r.try_get::<_, DateTime<Utc>>("observed_at").ok()),
+                    "lastSuccessAt": iso(r.try_get::<_, Option<DateTime<Utc>>>("last_success_at").ok().flatten()),
+                    "source": r.try_get::<_, String>("source").unwrap_or_default(),
+                })
+            }).collect();
+            Json(json!({"generated_at": iso(Some(now())), "observations": items, "count": items.len()})).into_response()
+        }
+        Err(_) => db_unavailable(),
+    }
+}
+
 async fn build_node_views(state: &AppState) -> Result<(Vec<NodeView>, Value, Option<Value>, Vec<NodeRow>), String> {
     let (nodes_res, latest_res, lease_res) = tokio::join!(
         state.db.nodes(),

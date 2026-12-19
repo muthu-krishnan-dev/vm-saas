@@ -214,6 +214,465 @@ impl Db {
         );
         client.query(&sql, &[&limit]).await.map_err(db_err)
     }
+
+    pub async fn applications(&self, limit: i64, offset: i64) -> Result<Vec<Row>, String> {
+        let client = self.registry().await?;
+        let sql = format!(
+            "SELECT app_id, environment, name, description, app_type, image, spec, config_hash, secret_refs, desired_state, config_version, created_at, updated_at, deleted_at \
+             FROM {}.applications WHERE deleted_at IS NULL ORDER BY updated_at DESC, app_id ASC LIMIT $1 OFFSET $2",
+            self.registry_schema
+        );
+        client.query(&sql, &[&limit, &offset]).await.map_err(db_err)
+    }
+
+    pub async fn application_by_id(&self, app_id: &str) -> Result<Option<Row>, String> {
+        let client = self.registry().await?;
+        let sql = format!(
+            "SELECT app_id, environment, name, description, app_type, image, spec, config_hash, secret_refs, desired_state, config_version, created_at, updated_at, deleted_at \
+             FROM {}.applications WHERE app_id = $1 AND deleted_at IS NULL",
+            self.registry_schema
+        );
+        client.query_opt(&sql, &[&app_id]).await.map_err(db_err)
+    }
+
+    pub async fn application_placements(&self, app_id: &str) -> Result<Vec<Row>, String> {
+        let client = self.registry().await?;
+        let sql = format!(
+            "SELECT placement_id, app_id, replica_index, node_id, placement_mode, storage_owner_node_id, portable, actual_state, created_at, updated_at \
+             FROM {}.application_placements WHERE app_id = $1 ORDER BY replica_index",
+            self.registry_schema
+        );
+        client.query(&sql, &[&app_id]).await.map_err(db_err)
+    }
+
+    pub async fn deployment_operations(&self, app_id: Option<&str>, status: Option<&str>, limit: i64) -> Result<Vec<Row>, String> {
+        let client = self.control().await?;
+        let sql = format!(
+            "SELECT operation_id, app_id, replica_index, node_id, operation_type, status, priority, idempotency_key, config_hash, payload, leader_generation, claimed_by, claim_expires_at, attempts, requested_by, last_error, result, created_at, updated_at, started_at, finished_at \
+             FROM {}.deployment_operations \
+             WHERE ($1 IS NULL OR app_id = $1) AND ($2 IS NULL OR status = $2) \
+             ORDER BY created_at DESC LIMIT $3",
+            self.control_schema
+        );
+        client.query(&sql, &[&app_id, &status, &limit]).await.map_err(db_err)
+    }
+
+    pub async fn application_observations(&self, app_id: &str) -> Result<Vec<Row>, String> {
+        let client = self.control().await?;
+        let sql = format!(
+            "SELECT observation_id, app_id, replica_index, node_id, actual_state, health_state, config_hash, image_digest, resource_usage, detail, observed_at, last_success_at, source \
+             FROM {}.application_observations WHERE app_id = $1 ORDER BY observed_at DESC LIMIT 200",
+            self.control_schema
+        );
+        client.query(&sql, &[&app_id]).await.map_err(db_err)
+    }
+
+    pub async fn latest_observations(&self, app_id: Option<&str>) -> Result<Vec<Row>, String> {
+        let client = self.control().await?;
+        let sql = format!(
+            "SELECT DISTINCT ON (app_id, replica_index) observation_id, app_id, replica_index, node_id, actual_state, health_state, config_hash, image_digest, resource_usage, detail, observed_at, last_success_at, source \
+             FROM {}.application_observations \
+             WHERE ($1::text IS NULL OR app_id = $1) \
+             ORDER BY app_id, replica_index, observed_at DESC, observation_id DESC",
+            self.control_schema
+        );
+        client.query(&sql, &[&app_id]).await.map_err(db_err)
+    }
+
+    pub async fn recover_expired_claims(&self, now: chrono::DateTime<chrono::Utc>) -> Result<i64, String> {
+        let client = self.control().await?;
+        let sql = format!(
+            "UPDATE {}.deployment_operations \
+               SET status = 'PENDING', claimed_by = NULL, claim_expires_at = NULL, \
+                   leader_generation = NULL, \
+                   last_error = 'claim expired; returned to pending', updated_at = %s \
+              WHERE status IN ('CLAIMED','RUNNING') AND claim_expires_at IS NOT NULL \
+                AND claim_expires_at < %s",
+            self.control_schema
+        );
+        let row = client
+            .execute(&sql, &[&now, &now])
+            .await
+            .map_err(db_err)?;
+        Ok(row as i64)
+    }
+
+    pub async fn claim_next(
+        &self,
+        worker_id: &str,
+        leader_generation: i64,
+        ttl_seconds: i32,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<Row>, String> {
+        let expires = now + chrono::Duration::seconds(ttl_seconds as i64);
+        let mut client = self.control().await?;
+        let tx = client.transaction().await.map_err(db_err)?;
+        tx.execute(
+            &format!(
+                "UPDATE {}.deployment_operations \
+                   SET status = 'PENDING', claimed_by = NULL, claim_expires_at = NULL, \
+                       leader_generation = NULL, \
+                       last_error = 'claim expired; returned to pending', updated_at = now() \
+                 WHERE status IN ('CLAIMED','RUNNING') AND claim_expires_at IS NOT NULL \
+                   AND claim_expires_at < now()",
+                self.control_schema
+            ),
+            &[],
+        )
+        .await
+        .map_err(db_err)?;
+        let picked = tx
+            .query_opt(
+                &format!(
+                    "SELECT operation_id FROM {}.deployment_operations \
+                     WHERE status = 'PENDING' \
+                     ORDER BY priority ASC, created_at ASC, operation_id ASC \
+                     FOR UPDATE SKIP LOCKED LIMIT 1",
+                    self.control_schema
+                ),
+                &[],
+            )
+            .await
+            .map_err(db_err)?;
+        let Some(operation_id) = picked.and_then(|r| r.try_get::<_, uuid::Uuid>("operation_id").ok()) else {
+            tx.rollback().await.map_err(db_err)?;
+            return Ok(None);
+        };
+        let row = tx
+            .query_one(
+                &format!(
+                    "UPDATE {}.deployment_operations \
+                       SET status = 'CLAIMED', claimed_by = $1, claim_expires_at = $2, \
+                           leader_generation = $3, attempts = attempts + 1, updated_at = now() \
+                     WHERE operation_id = $4 AND status = 'PENDING' \
+                     RETURNING operation_id, app_id, replica_index, node_id, operation_type, \
+                               status, priority, idempotency_key, config_hash, payload, \
+                               leader_generation, claimed_by, claim_expires_at, attempts, \
+                               requested_by, last_error, result, created_at, updated_at, \
+                               started_at, finished_at",
+                    self.control_schema
+                ),
+                &[&worker_id, &expires, &leader_generation, &operation_id],
+            )
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(Some(row))
+    }
+
+    pub async fn mark_running(
+        &self,
+        operation_id: &str,
+        worker_id: &str,
+        leader_generation: i64,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, String> {
+        let client = self.control().await?;
+        let sql = format!(
+            "UPDATE {}.deployment_operations \
+               SET status = 'RUNNING', started_at = %s, updated_at = %s \
+             WHERE operation_id = $1 AND status = 'CLAIMED' \
+               AND claimed_by = $2 AND leader_generation = $3",
+            self.control_schema
+        );
+        let n = client
+            .execute(&sql, &[&now, &now, &operation_id, &worker_id, &leader_generation])
+            .await
+            .map_err(db_err)?;
+        Ok(n == 1)
+    }
+
+    pub async fn finish_operation(
+        &self,
+        operation_id: &str,
+        worker_id: &str,
+        leader_generation: i64,
+        status: &str,
+        result: Option<&serde_json::Value>,
+        error: Option<&str>,
+    ) -> Result<bool, String> {
+        let client = self.control().await?;
+        let now = chrono::Utc::now();
+        let sql = format!(
+            "UPDATE {}.deployment_operations \
+               SET status = $1, finished_at = now(), updated_at = now(), \
+                   result = $2::jsonb, last_error = $3 \
+             WHERE operation_id = $4 AND status = 'RUNNING' \
+               AND claimed_by = $5 AND leader_generation = $6",
+            self.control_schema
+        );
+        let n = client
+            .execute(
+                &sql,
+                &[
+                    &status as &(dyn tokio_postgres::types::ToSql + Sync),
+                    &result as &(dyn tokio_postgres::types::ToSql + Sync),
+                    &error.map(|e| e.to_string()) as &(dyn tokio_postgres::types::ToSql + Sync),
+                    &operation_id as &(dyn tokio_postgres::types::ToSql + Sync),
+                    &worker_id as &(dyn tokio_postgres::types::ToSql + Sync),
+                    &leader_generation as &(dyn tokio_postgres::types::ToSql + Sync),
+                ],
+            )
+            .await
+            .map_err(db_err)?;
+        let _ = now;
+        Ok(n == 1)
+    }
+
+    pub async fn record_reconciliation(
+        &self,
+        app_id: &str,
+        replica_index: i32,
+        difference_class: &str,
+        severity: &str,
+        decision: &str,
+        dedupe_key: &str,
+    ) -> Result<(Option<i64>, bool), String> {
+        let client = self.control().await?;
+        let sql = format!(
+            "INSERT INTO {}.reconciliation_decisions \
+               (app_id, replica_index, difference_class, severity, decision, dedupe_key) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
+             ON CONFLICT (dedupe_key) DO NOTHING \
+             RETURNING decision_id",
+            self.control_schema
+        );
+        let inserted = client
+            .query_opt(
+                &sql,
+                &[
+                    &app_id as &(dyn tokio_postgres::types::ToSql + Sync),
+                    &replica_index as &(dyn tokio_postgres::types::ToSql + Sync),
+                    &difference_class as &(dyn tokio_postgres::types::ToSql + Sync),
+                    &severity as &(dyn tokio_postgres::types::ToSql + Sync),
+                    &decision as &(dyn tokio_postgres::types::ToSql + Sync),
+                    &dedupe_key as &(dyn tokio_postgres::types::ToSql + Sync),
+                ],
+            )
+            .await
+            .map_err(db_err)?;
+        match inserted {
+            Some(row) => {
+                let decision_id: Option<i64> = row.try_get("decision_id").ok();
+                Ok((decision_id, true))
+            }
+            None => {
+                let row = client
+                    .query_one(
+                        &format!(
+                            "SELECT decision_id FROM {}.reconciliation_decisions WHERE dedupe_key = $1",
+                            self.control_schema
+                        ),
+                        &[&dedupe_key],
+                    )
+                    .await
+                    .map_err(db_err)?;
+                let decision_id: i64 = row.try_get("decision_id").unwrap_or(0);
+                Ok((Some(decision_id), false))
+            }
+        }
+    }
+
+    pub async fn create_operation_if_absent(
+        &self,
+        operation_id: &str,
+        app_id: &str,
+        replica_index: i32,
+        node_id: Option<&str>,
+        operation_type: &str,
+        priority: i32,
+        idempotency_key: &str,
+        config_hash: &str,
+        payload: &serde_json::Value,
+        requested_by: Option<&str>,
+    ) -> Result<Option<Row>, String> {
+        let client = self.control().await?;
+        let sql = format!(
+            "INSERT INTO {}.deployment_operations \
+               (operation_id, app_id, replica_index, node_id, operation_type, \
+                priority, idempotency_key, config_hash, payload, requested_by) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10) \
+             ON CONFLICT (idempotency_key) DO NOTHING \
+             RETURNING operation_id, app_id, replica_index, node_id, operation_type, \
+                       status, priority, idempotency_key, config_hash, payload, \
+                       leader_generation, claimed_by, claim_expires_at, attempts, \
+                       requested_by, last_error, result, created_at, updated_at, \
+                       started_at, finished_at",
+            self.control_schema
+        );
+        let row = client
+            .query_opt(
+                &sql,
+                &[
+                    &uuid::Uuid::parse_str(operation_id).map_err(|e| format!("invalid operation_id: {e}"))?,
+                    &uuid::Uuid::parse_str(app_id).map_err(|e| format!("invalid app_id: {e}"))?,
+                    &replica_index,
+                    &node_id,
+                    &operation_type,
+                    &priority,
+                    &idempotency_key,
+                    &config_hash,
+                    &payload,
+                    &requested_by,
+                ],
+            )
+            .await
+            .map_err(db_err)?;
+        Ok(row)
+    }
+
+    pub async fn link_reconciliation_operation(&self, decision_id: i64, operation_id: &str) -> Result<bool, String> {
+        let client = self.control().await?;
+        let sql = format!(
+            "UPDATE {}.reconciliation_decisions SET operation_id = $1 \
+             WHERE decision_id = $2 AND operation_id IS NULL",
+            self.control_schema
+        );
+        let n = client
+            .execute(&sql, &[&operation_id, &decision_id])
+            .await
+            .map_err(db_err)?;
+        Ok(n == 1)
+    }
+
+    pub async fn mark_reconciliation_resolved(&self, decision_id: i64) -> Result<bool, String> {
+        let client = self.control().await?;
+        let sql = format!(
+            "UPDATE {}.reconciliation_decisions SET resolved_at = now() \
+             WHERE decision_id = $1 AND resolved_at IS NULL",
+            self.control_schema
+        );
+        let n = client
+            .execute(&sql, &[&decision_id])
+            .await
+            .map_err(db_err)?;
+        Ok(n == 1)
+    }
+
+    pub async fn insert_observation(
+        &self,
+        app_id: &str,
+        replica_index: i32,
+        node_id: &str,
+        actual_state: &str,
+        health_state: &str,
+        config_hash: Option<&str>,
+        image_digest: Option<&str>,
+        resource_usage: &serde_json::Value,
+        detail: &serde_json::Value,
+        observed_at: chrono::DateTime<chrono::Utc>,
+        last_success_at: Option<&chrono::DateTime<chrono::Utc>>,
+        source: &str,
+    ) -> Result<i64, String> {
+        let client = self.control().await?;
+        let sql = format!(
+            "INSERT INTO {}.application_observations \
+               (app_id, replica_index, node_id, actual_state, health_state, \
+                config_hash, image_digest, resource_usage, detail, observed_at, last_success_at, source) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10, $11, $12) \
+             RETURNING observation_id",
+            self.control_schema
+        );
+        let row = client
+            .query_one(
+                &sql,
+                &[
+                    &uuid::Uuid::parse_str(app_id).map_err(|e| format!("invalid app_id: {e}"))?,
+                    &replica_index,
+                    &node_id,
+                    &actual_state,
+                    &health_state,
+                    &config_hash,
+                    &image_digest,
+                    &resource_usage,
+                    &detail,
+                    &observed_at,
+                    &last_success_at,
+                    &source,
+                ],
+            )
+            .await
+            .map_err(db_err)?;
+        let observation_id: i64 = row.try_get("observation_id").unwrap_or(0);
+        Ok(observation_id)
+    }
+
+    pub async fn record_event(
+        &self,
+        app_id: &str,
+        replica_index: Option<i32>,
+        event: &str,
+        detail: &serde_json::Value,
+        actor: Option<&str>,
+        leader_generation: Option<i64>,
+    ) -> Result<i64, String> {
+        let client = self.control().await?;
+        let sql = format!(
+            "INSERT INTO {}.application_events \
+               (app_id, replica_index, event, detail, actor, leader_generation) \
+             VALUES ($1, $2, $3, $4::jsonb, $5, $6) \
+             RETURNING event_id",
+            self.control_schema
+        );
+        let row = client
+            .query_one(
+                &sql,
+                &[
+                    &uuid::Uuid::parse_str(app_id).map_err(|e| format!("invalid app_id: {e}"))?,
+                    &replica_index,
+                    &event,
+                    &detail,
+                    &actor,
+                    &leader_generation,
+                ],
+            )
+            .await
+            .map_err(db_err)?;
+        let event_id: i64 = row.try_get("event_id").unwrap_or(0);
+        Ok(event_id)
+    }
+
+    pub async fn list_reconciliations(
+        &self,
+        app_id: Option<&str>,
+        unresolved_only: bool,
+        limit: i64,
+    ) -> Result<Vec<Row>, String> {
+        let client = self.control().await?;
+        let sql = format!(
+            "SELECT decision_id, app_id, replica_index, difference_class, severity, decision, \
+                    dedupe_key, operation_id, resolved_at, created_at \
+             FROM {}.reconciliation_decisions \
+             WHERE ($1::text IS NULL OR app_id = $1) \
+               AND ($2::bool IS NULL OR $2 = true) \
+             ORDER BY created_at DESC LIMIT $3",
+            self.control_schema
+        );
+        client
+            .query(&sql, &[&app_id, &unresolved_only, &limit])
+            .await
+            .map_err(db_err)
+    }
+
+    pub async fn list_events(&self, app_id: Option<&str>, limit: i64) -> Result<Vec<Row>, String> {
+        let client = self.control().await?;
+        let sql = format!(
+            "SELECT event_id, app_id, replica_index, event, detail, actor, leader_generation, created_at \
+             FROM {}.application_events \
+             WHERE ($1::text IS NULL OR app_id = $1) \
+             ORDER BY created_at DESC LIMIT $2",
+            self.control_schema
+        );
+        client.query(&sql, &[&app_id, &limit]).await.map_err(db_err)
+    }
+
+    pub async fn get_application(&self, app_id: &str) -> Result<Option<Row>, String> {
+        self.application_by_id(app_id).await
+    }
+
+    pub async fn list_placements(&self, app_id: &str) -> Result<Vec<Row>, String> {
+        self.application_placements(app_id).await
+    }
 }
 
 fn db_err<E: std::fmt::Debug + std::fmt::Display>(e: E) -> String {

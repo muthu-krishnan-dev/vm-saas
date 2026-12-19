@@ -3,6 +3,7 @@ mod auth;
 mod config;
 mod db;
 mod models;
+mod orchestration;
 mod util;
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
@@ -49,6 +50,10 @@ async fn main() {
         .route("/api/monitoring", get(api::monitoring))
         .route("/api/recovery", get(api::recovery))
         .route("/api/nodes/:id/observations", get(api::node_observations))
+        .route("/api/v1/applications", get(api::applications))
+        .route("/api/v1/applications/:id", get(api::application_by_id))
+        .route("/api/v1/applications/:id/operations", get(api::application_operations))
+        .route("/api/v1/applications/:id/observations", get(api::application_observations_api))
         .fallback(api::api_not_found)
         .route_layer(middleware::from_fn_with_state(state.clone(), auth::require_auth))
         .route_layer(middleware::from_fn(reject_writes));
