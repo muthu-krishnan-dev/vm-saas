@@ -21,7 +21,6 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import infra_registry as registry  # noqa: E402
 import leadership as leadership_mod  # noqa: E402
 import app_platform as platform  # noqa: E402
-from db import local_tailscale_status as _ts_status_unused  # type: ignore  # noqa: F401
 
 DEFAULT_STATE_PATH = ROOT / "state" / "app-ingress-routes.json"
 DEFAULT_CADDY_JSON = ROOT / "state" / "caddy-apps.json"
@@ -162,7 +161,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     ts_ips = local_tailscale_ips()
-    with registry.connect_control(url=os.environ.get(args.control_db_url_env, "")) as control_conn, registry.connect() as registry_conn:
+    with registry.connect(db_url_env=args.control_db_url_env) as control_conn, registry.connect() as registry_conn:
         store = platform.PlatformStore(control_conn)
         routes = store.list_ingress_routes(enabled_only=True)
         resolved = []

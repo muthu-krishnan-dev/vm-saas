@@ -400,8 +400,13 @@ def render_caddy_routes(routes: list[dict]) -> dict:
         if not target:
             continue
         dial = f"{target}:{port}"
+        match: dict[str, list[str]] = {"host": [host]}
+        prefix = str(r.get("path_prefix") or "/").strip()
+        if prefix and prefix != "/":
+            prefix = "/" + prefix.strip("/")
+            match["path"] = [prefix + "/*"]
         apps.append({
-            "match": [{"host": [host]}],
+            "match": [match],
             "handle": [{"handler": "reverse_proxy", "upstreams": [{"dial": dial}]}],
             "terminal": True,
         })
