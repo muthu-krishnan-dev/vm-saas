@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 import infra_registry as registry
+from psycopg.rows import dict_row
 
 REGISTRY_SCHEMA = registry.DEFAULT_SCHEMA
 CONTROL_SCHEMA = "infra_control"
@@ -266,7 +267,8 @@ class PlatformStore:
         return rows
 
     def update_deployment_request_status(self, request_id: str, status: str, *, error: str | None = None,
-                                         leader_generation: int | None = None, expected_status: str | None = None) -> dict | None:
+                                         leader_generation: int | None = None, expected_status: str | None = None,
+                                         claimed_by: str | None = None) -> dict | None:
         if status not in DEPLOYMENT_STATUSES:
             raise PlatformError(f"invalid status: {status}")
         with self.conn.cursor(row_factory=dict_row) as cur:
@@ -283,9 +285,9 @@ class PlatformStore:
             if status in ("SUCCESS","FAILED","CANCELLED","ROLLED_BACK","INTERRUPTED"):
                 ts += ", finished_at=now()"
             cur.execute(
-                f"""UPDATE {self.cs}.deployment_requests SET status=%s, error=%s, leader_generation=COALESCE(%s, leader_generation), updated_at=now() {ts}
+                f"""UPDATE {self.cs}.deployment_requests SET status=%s, error=%s, leader_generation=COALESCE(%s, leader_generation), claimed_by=COALESCE(%s, claimed_by), updated_at=now() {ts}
                     WHERE request_id=%s RETURNING *""",
-                (status, error, leader_generation, str(request_id)),
+                (status, error, leader_generation, claimed_by, str(request_id)),
             )
             row = _row(cur.fetchone())
         self.conn.commit()

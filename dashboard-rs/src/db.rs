@@ -895,7 +895,7 @@ impl Db {
         ).await.map_err(db_err)?;
         if let Some(r) = row { return Ok((r, true)); }
         let existing = client.query_one(
-            &format!("SELECT delivery_id, provider, provider_delivery_id, app_id, event_type, ref_name, commit_sha, signature_valid, accepted, status, attempts, payload, error, created_at, processed_at FROM {}.webhook_deliveries WHERE provider=$1 AND provider_delivery_id=$2", self.control_schema),
+            &format!("SELECT delivery_id, provider, provider_delivery_id, app_id, event_type, ref_name, commit_sha, signature_valid, accepted, status, payload, error, created_at, processed_at FROM {}.webhook_deliveries WHERE provider=$1 AND provider_delivery_id=$2", self.control_schema),
             &[&provider, &provider_delivery_id],
         ).await.map_err(db_err)?;
         Ok((existing, false))

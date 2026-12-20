@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Leader-only bridge from durable deployment_requests to the existing controller's
+deployment_operations queue. Does not deploy itself: it records the requested image
+update in registry and enqueues a fenced DEPLOY operation for the coordinator.
+"""
+from __future__ import annotations
+import argparse, json, os, signal, sys, time, uuid
+from datetime import timedelta
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import infra_registry as registry  # noqa: E402
+import leadership as leadership_mod  # noqa: E402
+from app_platform import PlatformError, PlatformStore, utcnow  # noqa: E402
+from orchestration_store import OrchestrationStore  # noqa: E402
+from orchestration_registry import ApplicationRegistry  # noqa: E402
+
+
+def load_envs():
+    for name in ("neon-registry.env", "neon-monitoring.env", "neon-lease.env"):
+        p = ROOT / "secrets" / name
+        if not p.exists():
+            continue
+        for line in p.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith('#') or '=' not in line:
+                continue
+            k, v = line.split('=', 1)
+            k = k.strip().removeprefix('export ').strip()
+            os.environ.setdefault(k, v.strip().strip('"').strip("'"))
+
+
+def pick_node(registry_conn, app_id: str) -> str | None:
+    with registry_conn.cursor() as cur:
+        cur.execute(
+            """SELECT p.node_id FROM infra_registry.application_placements p
+               JOIN infra_registry.infrastructure_nodes n ON n.node_id=p.node_id
+               WHERE p.app_id=%s AND n.enabled=true AND n.deleted_at IS NULL
+               ORDER BY CASE WHEN p.actual_state='RUNNING' THEN 0 ELSE 1 END, p.replica_index LIMIT 1""",
+            (str(app_id),),
+        )
+        row = cur.fetchone()
+    return str(row[0]) if row else None
+
+
+def process_once(control_conn, registry_conn, worker_id: str, generation: int) -> dict:
+    platform = PlatformStore(control_conn)
+    ops = OrchestrationStore(control_conn)
+    reg = ApplicationRegistry(registry_conn)
+    with control_conn.cursor() as cur:
+        cur.execute(
+            f"""SELECT request_id, app_id, environment_name, source_ref, commit_sha, image_ref, payload
+                FROM {platform.cs}.deployment_requests WHERE status='PENDING'
+                ORDER BY created_at ASC LIMIT 20 FOR UPDATE SKIP LOCKED"""
+        )
+        requests = [dict(zip([d[0] for d in cur.description], r)) for r in cur.fetchall()]
+    out = {"considered": len(requests), "created": 0, "failed": 0, "skipped": 0}
+    for req in requests:
+        rid = str(req["request_id"])
+        app_id = str(req["app_id"])
+        image_ref = req.get("image_ref")
+        payload = req.get("payload") or {}
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except Exception:
+                payload = {}
+        if not image_ref:
+            image_ref = payload.get("image") or payload.get("imageRef")
+        try:
+            platform.update_deployment_request_status(rid, "CLAIMED", expected_status="PENDING", leader_generation=generation, claimed_by=worker_id)
+            if not image_ref:
+                platform.update_deployment_request_status(rid, "FAILED", expected_status="CLAIMED", leader_generation=generation, error="no image reference resolved")
+                out["failed"] += 1
+                continue
+            app = reg.get(app_id)
+            if not app:
+                platform.update_deployment_request_status(rid, "FAILED", expected_status="CLAIMED", leader_generation=generation, error="application not found")
+                out["failed"] += 1
+                continue
+            if app.get("image") != image_ref:
+                reg.update(app_id, {"image": image_ref})
+            node_id = pick_node(registry_conn, app_id)
+            if not node_id:
+                platform.update_deployment_request_status(rid, "FAILED", expected_status="CLAIMED", leader_generation=generation, error="no eligible placement available")
+                out["failed"] += 1
+                continue
+            idem = f"platform-request:{rid}"
+            operation_id = str(uuid.uuid4())
+            decision = {
+                "operationId": operation_id,
+                "appId": app_id,
+                "replicaIndex": 0,
+                "nodeId": node_id,
+                "operationType": "DEPLOY",
+                "priority": 100,
+                "idempotencyKey": idem,
+                "configHash": app.get("configHash") or str(image_ref),
+                "payload": {"requestId": rid, "source": "deployment_request", "image": image_ref},
+                "requestedBy": "deployment-processor",
+            }
+            op, existing = ops.create_operation_if_absent(decision)
+            if op is None and existing is None:
+                platform.update_deployment_request_status(rid, "FAILED", expected_status="CLAIMED", leader_generation=generation, error="failed to create deployment operation")
+                out["failed"] += 1
+                continue
+            platform.update_deployment_request_status(rid, "BUILDING", expected_status="CLAIMED", leader_generation=generation)
+            out["created"] += 1
+        except PlatformError as exc:
+            out["skipped"] += 1
+            print(f"deployment-processor: request {rid} skipped: {exc}", file=sys.stderr)
+        except Exception as exc:
+            out["failed"] += 1
+            print(f"deployment-processor: request {rid} failed: {exc}", file=sys.stderr)
+    return out
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--poll-seconds", type=int, default=5)
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--control-db-url-env", default=leadership_mod.DEFAULT_DB_URL_ENV)
+    args = ap.parse_args(argv)
+    load_envs()
+    hostname = os.uname().nodename
+    worker_id = f"deployment-processor-{hostname}"
+    stop = False
+    def _h(s, f):
+        nonlocal stop
+        stop = True
+    signal.signal(signal.SIGTERM, _h)
+    signal.signal(signal.SIGINT, _h)
+    print(f"deployment-processor: start host={hostname}", flush=True)
+    while not stop:
+        status = leadership_mod.leadership_status(db_url_env=args.control_db_url_env)
+        holder = status.get("holder") if status.get("leader_active") else None
+        generation = int(status.get("generation") or 0)
+        if holder == hostname and generation > 0:
+            with registry.connect(url=os.environ.get(args.control_db_url_env, "")) as cc, registry.connect() as rc:
+                out = process_once(cc, rc, worker_id, generation)
+            if out["considered"] or out["created"] or out["failed"]:
+                print(json.dumps(out), flush=True)
+        if args.once:
+            break
+        time.sleep(args.poll_seconds)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

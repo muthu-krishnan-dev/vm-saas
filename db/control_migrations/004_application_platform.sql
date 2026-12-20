@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS {{schema}}.deployment_requests (
     commit_sha text,
     image_ref text,
     requested_by text,
+    claimed_by text,
     status text NOT NULL DEFAULT 'PENDING',
     idempotency_key text,
     payload jsonb NOT NULL DEFAULT '{}'::jsonb,
