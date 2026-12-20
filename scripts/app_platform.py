@@ -219,6 +219,18 @@ class PlatformStore:
         self.conn.commit()
         return rows
 
+    def update_domain_dns(self, domain_id: str, *, status: str, dns_record_id: str | None = None, last_error: str | None = None) -> dict:
+        with self.conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                f"""UPDATE {self.rs}.application_domains
+                    SET status=%s, dns_record_id=COALESCE(%s, dns_record_id), last_error=%s, updated_at=now()
+                    WHERE domain_id=%s AND deleted_at IS NULL RETURNING *""",
+                (status, dns_record_id, last_error, str(domain_id)),
+            )
+            row = cur.fetchone()
+        self.conn.commit()
+        return _row(row) if row else {}
+
     def delete_domain(self, domain_id: str) -> bool:
         with self.conn.cursor() as cur:
             cur.execute(f"UPDATE {self.rs}.application_domains SET deleted_at=now(), status='REMOVED', updated_at=now() WHERE domain_id=%s AND deleted_at IS NULL", (str(domain_id),))
