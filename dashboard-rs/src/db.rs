@@ -792,6 +792,46 @@ impl Db {
         self.application_placements(app_id).await
     }
 
+    pub async fn list_app_git_sources(&self, app_id: &str) -> Result<Vec<Row>, String> {
+        let app_uuid = uuid::Uuid::parse_str(app_id).map_err(|e| format!("invalid app_id: {e}"))?;
+        let client = self.registry().await?;
+        let sql = format!(
+            "SELECT source_id, app_id, provider, repo_url, branch, commit_sha, deploy_key_ref, webhook_secret_ref, auto_deploy, config, created_at, updated_at FROM {}.application_git_sources WHERE app_id=$1 ORDER BY created_at DESC",
+            self.registry_schema
+        );
+        client.query(&sql, &[&app_uuid]).await.map_err(db_err)
+    }
+
+    pub async fn upsert_app_git_source(&self, app_id: &str, source_id: Option<&str>, provider: &str, repo_url: &str, branch: &str, auto_deploy: bool, commit_sha: Option<&str>, deploy_key_ref: Option<&str>, webhook_secret_ref: Option<&str>, config: &serde_json::Value) -> Result<Row, String> {
+        let app_uuid = uuid::Uuid::parse_str(app_id).map_err(|e| format!("invalid app_id: {e}"))?;
+        let sid = match source_id { Some(v) => uuid::Uuid::parse_str(v).map_err(|e| format!("invalid source_id: {e}"))?, None => uuid::Uuid::new_v4() };
+        let client = self.registry().await?;
+        let sql = format!(
+            "INSERT INTO {}.application_git_sources (source_id, app_id, provider, repo_url, branch, commit_sha, deploy_key_ref, webhook_secret_ref, auto_deploy, config) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb) ON CONFLICT (source_id) DO UPDATE SET repo_url=EXCLUDED.repo_url, branch=EXCLUDED.branch, provider=EXCLUDED.provider, commit_sha=EXCLUDED.commit_sha, deploy_key_ref=EXCLUDED.deploy_key_ref, webhook_secret_ref=EXCLUDED.webhook_secret_ref, auto_deploy=EXCLUDED.auto_deploy, config=EXCLUDED.config, updated_at=now() RETURNING source_id, app_id, provider, repo_url, branch, commit_sha, deploy_key_ref, webhook_secret_ref, auto_deploy, config, created_at, updated_at",
+            self.registry_schema
+        );
+        client.query_one(&sql, &[&sid, &app_uuid, &provider, &repo_url, &branch, &commit_sha, &deploy_key_ref, &webhook_secret_ref, &auto_deploy, config]).await.map_err(db_err)
+    }
+
+    pub async fn list_webhook_deliveries(&self, limit: i64) -> Result<Vec<Row>, String> {
+        let client = self.control().await?;
+        let sql = format!(
+            "SELECT delivery_id, provider, provider_delivery_id, app_id, repo_url, event_type, ref_name, commit_sha, signature_valid, accepted, status, attempts, payload, error, created_at, processed_at FROM {}.webhook_deliveries ORDER BY created_at DESC LIMIT $1",
+            self.control_schema
+        );
+        client.query(&sql, &[&limit]).await.map_err(db_err)
+    }
+
+    pub async fn list_platform_audit(&self, app_id: Option<&str>, limit: i64) -> Result<Vec<Row>, String> {
+        let client = self.control().await?;
+        let app_uuid = match app_id { Some(v) => Some(uuid::Uuid::parse_str(v).map_err(|e| format!("invalid app_id: {e}"))?), None => None };
+        let sql = format!(
+            "SELECT audit_id, app_id, actor, action, resource_type, resource_id, detail, created_at FROM {}.deployment_audit WHERE ($1::uuid IS NULL OR app_id=$1::uuid) ORDER BY created_at DESC LIMIT $2",
+            self.control_schema
+        );
+        client.query(&sql, &[&app_uuid, &limit]).await.map_err(db_err)
+    }
+
     pub async fn app_id_for_repo(&self, repo_url: &str) -> Result<Option<String>, String> {
         let client = self.registry().await?;
         let sql = format!(
@@ -877,25 +917,25 @@ impl Db {
             "INSERT INTO {}.deployment_requests (app_id, environment_name, source_type, source_ref, commit_sha, requested_by, idempotency_key, payload) \
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb) \
              ON CONFLICT (idempotency_key) DO UPDATE SET updated_at=now() \
-             RETURNING request_id, app_id, environment_name, source_type, source_ref, commit_sha, image_ref, status, requested_by, leader_generation, claimed_by, idempotency_key, payload, NULL::jsonb AS result, error, created_at, updated_at, started_at, finished_at",
+             RETURNING request_id, app_id, environment_name, source_type, source_ref, commit_sha, image_ref, status, requested_by, leader_generation, claimed_by, idempotency_key, payload, result, error, created_at, updated_at, started_at, finished_at",
             self.control_schema
         );
         client.query_one(&sql, &[&app_uuid, &environment_name, &source_type, &source_ref, &commit_sha, &requested_by, &idempotency_key, payload]).await.map_err(db_err)
     }
 
-    pub async fn record_webhook_delivery(&self, provider: &str, provider_delivery_id: &str, app_id: Option<&str>, _event_type: &str, ref_name: Option<&str>, commit_sha: Option<&str>, signature_valid: bool, accepted: bool, status: &str, payload: &serde_json::Value, error: Option<&str>, repo_url: Option<&str>) -> Result<(Row, bool), String> {
+    pub async fn record_webhook_delivery(&self, provider: &str, provider_delivery_id: &str, app_id: Option<&str>, event_type: &str, ref_name: Option<&str>, commit_sha: Option<&str>, signature_valid: bool, accepted: bool, status: &str, payload: &serde_json::Value, error: Option<&str>, repo_url: Option<&str>) -> Result<(Row, bool), String> {
         let client = self.control().await?;
         let app_uuid = match app_id { Some(v) => Some(uuid::Uuid::parse_str(v).map_err(|e| format!("invalid app_id: {e}"))?), None => None };
         let row = client.query_opt(
             &format!(
-                "INSERT INTO {}.webhook_deliveries (provider, provider_delivery_id, app_id, event_type, ref_name, commit_sha, signature_valid, accepted, status, payload, error)                  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11)                  ON CONFLICT (provider, provider_delivery_id) DO NOTHING                  RETURNING delivery_id, provider, provider_delivery_id, app_id, event_type, ref_name, commit_sha, signature_valid, accepted, status, attempts, payload, error, created_at, processed_at",
+                "INSERT INTO {}.webhook_deliveries (provider, provider_delivery_id, app_id, repo_url, event_type, ref_name, commit_sha, signature_valid, accepted, status, payload, error) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12) ON CONFLICT (provider, provider_delivery_id) DO NOTHING RETURNING delivery_id, provider, provider_delivery_id, app_id, repo_url, event_type, ref_name, commit_sha, signature_valid, accepted, status, attempts, payload, error, created_at, processed_at",
                 self.control_schema
             ),
-            &[&provider, &provider_delivery_id, &app_uuid, &repo_url, &ref_name, &commit_sha, &signature_valid, &accepted, &status, payload, &error],
+            &[&provider, &provider_delivery_id, &app_uuid, &repo_url, &event_type, &ref_name, &commit_sha, &signature_valid, &accepted, &status, payload, &error],
         ).await.map_err(db_err)?;
         if let Some(r) = row { return Ok((r, true)); }
         let existing = client.query_one(
-            &format!("SELECT delivery_id, provider, provider_delivery_id, app_id, event_type, ref_name, commit_sha, signature_valid, accepted, status, payload, error, created_at, processed_at FROM {}.webhook_deliveries WHERE provider=$1 AND provider_delivery_id=$2", self.control_schema),
+            &format!("SELECT delivery_id, provider, provider_delivery_id, app_id, repo_url, event_type, ref_name, commit_sha, signature_valid, accepted, status, attempts, payload, error, created_at, processed_at FROM {}.webhook_deliveries WHERE provider=$1 AND provider_delivery_id=$2", self.control_schema),
             &[&provider, &provider_delivery_id],
         ).await.map_err(db_err)?;
         Ok((existing, false))
@@ -905,7 +945,7 @@ impl Db {
         let client = self.control().await?;
         let app_uuid = match app_id { Some(v) => Some(uuid::Uuid::parse_str(v).map_err(|e| format!("invalid app_id: {e}"))?), None => None };
         let sql = format!(
-            "SELECT request_id, app_id, environment_name, source_type, source_ref, commit_sha, image_ref, status, requested_by, leader_generation, claimed_by, idempotency_key, payload, NULL::jsonb AS result, error, created_at, updated_at, started_at, finished_at \
+            "SELECT request_id, app_id, environment_name, source_type, source_ref, commit_sha, image_ref, status, requested_by, leader_generation, claimed_by, idempotency_key, payload, result, error, created_at, updated_at, started_at, finished_at \
              FROM {}.deployment_requests WHERE ($1::uuid IS NULL OR app_id=$1::uuid) ORDER BY created_at DESC LIMIT $2",
             self.control_schema
         );

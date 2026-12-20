@@ -1237,12 +1237,59 @@ fn row_json(row: &tokio_postgres::Row, cols: &[(&str,&str)]) -> serde_json::Valu
         if let Ok(v) = row.try_get::<_, bool>(*col) { m.insert((*key).to_string(), json!(v)); continue; }
         if let Ok(v) = row.try_get::<_, serde_json::Value>(*col) { m.insert((*key).to_string(), v); continue; }
         if let Ok(v) = row.try_get::<_, DateTime<Utc>>(*col) { m.insert((*key).to_string(), serde_json::Value::String(v.to_rfc3339())); continue; }
-        if let Ok(v) = row.try_get::<_, Option<String>>(*col) { m.insert((*key).to_string(), v.map(serde_json::Value::String).unwrap_or(serde_json::Value::Null)); continue; }
+        if let Ok(v) = row.try_get::<_, Option<bool>>(*col) { m.insert((*key).to_string(), v.map(|x| json!(x)).unwrap_or(serde_json::Value::Null)); continue; }
+        if let Ok(v) = row.try_get::<_, Option<i32>>(*col) { m.insert((*key).to_string(), v.map(|x| json!(x)).unwrap_or(serde_json::Value::Null)); continue; }
         if let Ok(v) = row.try_get::<_, Option<i64>>(*col) { m.insert((*key).to_string(), v.map(|x| json!(x)).unwrap_or(serde_json::Value::Null)); continue; }
+        if let Ok(v) = row.try_get::<_, Option<String>>(*col) { m.insert((*key).to_string(), v.map(serde_json::Value::String).unwrap_or(serde_json::Value::Null)); continue; }
         if let Ok(v) = row.try_get::<_, Option<uuid::Uuid>>(*col) { m.insert((*key).to_string(), v.map(|x| serde_json::Value::String(x.to_string())).unwrap_or(serde_json::Value::Null)); continue; }
+        if let Ok(v) = row.try_get::<_, Option<serde_json::Value>>(*col) { m.insert((*key).to_string(), v.unwrap_or(serde_json::Value::Null)); continue; }
         m.insert((*key).to_string(), serde_json::Value::Null);
     }
     serde_json::Value::Object(m)
+}
+
+pub async fn list_app_git_sources(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.db.list_app_git_sources(&id).await {
+        Ok(rows) => Json(json!({"sources": rows.iter().map(|r| row_json(r, &[("source_id","sourceId"),("app_id","appId"),("provider","provider"),("repo_url","repoUrl"),("branch","branch"),("commit_sha","commitSha"),("deploy_key_ref","deployKeyRef"),("webhook_secret_ref","webhookSecretRef"),("auto_deploy","autoDeploy"),("config","config"),("created_at","createdAt"),("updated_at","updatedAt")])).collect::<Vec<_>>()})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn upsert_app_git_source(State(state): State<AppState>, Path(id): Path<String>, Json(payload): Json<serde_json::Value>) -> Response {
+    let provider = payload.get("provider").and_then(|v| v.as_str()).unwrap_or("github");
+    if !matches!(provider, "github" | "git" | "docker_image" | "compose") {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid provider"}))).into_response();
+    }
+    let repo_url = payload.get("repoUrl").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if repo_url.is_empty() { return (StatusCode::BAD_REQUEST, Json(json!({"error":"repoUrl required"}))).into_response(); }
+    let branch = payload.get("branch").and_then(|v| v.as_str()).unwrap_or("main");
+    let auto_deploy = payload.get("autoDeploy").and_then(|v| v.as_bool()).unwrap_or(false);
+    let commit_sha = payload.get("commitSha").and_then(|v| v.as_str());
+    let deploy_key_ref = payload.get("deployKeyRef").and_then(|v| v.as_str());
+    let webhook_secret_ref = payload.get("webhookSecretRef").and_then(|v| v.as_str());
+    let source_id = payload.get("sourceId").and_then(|v| v.as_str());
+    let config = payload.get("config").cloned().unwrap_or_else(|| json!({}));
+    match state.db.upsert_app_git_source(&id, source_id, provider, &repo_url, branch, auto_deploy, commit_sha, deploy_key_ref, webhook_secret_ref, &config).await {
+        Ok(row) => Json(row_json(&row, &[("source_id","sourceId"),("app_id","appId"),("provider","provider"),("repo_url","repoUrl"),("branch","branch"),("commit_sha","commitSha"),("deploy_key_ref","deployKeyRef"),("webhook_secret_ref","webhookSecretRef"),("auto_deploy","autoDeploy"),("config","config"),("created_at","createdAt"),("updated_at","updatedAt")])).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn list_webhook_deliveries(State(state): State<AppState>, Query(q): Query<HashMap<String,String>>) -> Response {
+    let limit = clamp_limit(q.get("limit").cloned(), 50, 200);
+    match state.db.list_webhook_deliveries(limit).await {
+        Ok(rows) => Json(json!({"deliveries": rows.iter().map(|r| row_json(r, &[("delivery_id","deliveryId"),("provider","provider"),("provider_delivery_id","providerDeliveryId"),("app_id","appId"),("repo_url","repoUrl"),("event_type","eventType"),("ref_name","refName"),("commit_sha","commitSha"),("signature_valid","signatureValid"),("accepted","accepted"),("status","status"),("attempts","attempts"),("payload","payload"),("error","error"),("created_at","createdAt"),("processed_at","processedAt")])).collect::<Vec<_>>()})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn list_platform_audit(State(state): State<AppState>, Query(q): Query<HashMap<String,String>>) -> Response {
+    let app_id = q.get("appId").map(|s| s.as_str());
+    let limit = clamp_limit(q.get("limit").cloned(), 50, 200);
+    match state.db.list_platform_audit(app_id, limit).await {
+        Ok(rows) => Json(json!({"events": rows.iter().map(|r| row_json(r, &[("audit_id","auditId"),("app_id","appId"),("actor","actor"),("action","action"),("resource_type","resourceType"),("resource_id","resourceId"),("detail","detail"),("created_at","createdAt")])).collect::<Vec<_>>()})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
 }
 
 pub async fn list_app_environments(State(state): State<AppState>, Path(id): Path<String>) -> Response {
