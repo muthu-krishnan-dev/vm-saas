@@ -1226,3 +1226,98 @@ fn leadership_timeline(history_rows: &[tokio_postgres::Row], current_node_id: Op
     }
     segments
 }
+
+fn row_json(row: &tokio_postgres::Row, cols: &[(&str,&str)]) -> serde_json::Value {
+    let mut m = serde_json::Map::new();
+    for (col, key) in cols {
+        if let Ok(v) = row.try_get::<_, uuid::Uuid>(*col) { m.insert((*key).to_string(), serde_json::Value::String(v.to_string())); continue; }
+        if let Ok(v) = row.try_get::<_, String>(*col) { m.insert((*key).to_string(), serde_json::Value::String(v)); continue; }
+        if let Ok(v) = row.try_get::<_, i32>(*col) { m.insert((*key).to_string(), json!(v)); continue; }
+        if let Ok(v) = row.try_get::<_, i64>(*col) { m.insert((*key).to_string(), json!(v)); continue; }
+        if let Ok(v) = row.try_get::<_, bool>(*col) { m.insert((*key).to_string(), json!(v)); continue; }
+        if let Ok(v) = row.try_get::<_, serde_json::Value>(*col) { m.insert((*key).to_string(), v); continue; }
+        if let Ok(v) = row.try_get::<_, DateTime<Utc>>(*col) { m.insert((*key).to_string(), serde_json::Value::String(v.to_rfc3339())); continue; }
+        if let Ok(v) = row.try_get::<_, Option<String>>(*col) { m.insert((*key).to_string(), v.map(serde_json::Value::String).unwrap_or(serde_json::Value::Null)); continue; }
+        if let Ok(v) = row.try_get::<_, Option<i64>>(*col) { m.insert((*key).to_string(), v.map(|x| json!(x)).unwrap_or(serde_json::Value::Null)); continue; }
+        if let Ok(v) = row.try_get::<_, Option<uuid::Uuid>>(*col) { m.insert((*key).to_string(), v.map(|x| serde_json::Value::String(x.to_string())).unwrap_or(serde_json::Value::Null)); continue; }
+        m.insert((*key).to_string(), serde_json::Value::Null);
+    }
+    serde_json::Value::Object(m)
+}
+
+pub async fn list_app_environments(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.db.list_app_environments(&id).await {
+        Ok(rows) => Json(json!({"environments": rows.iter().map(|r| row_json(r, &[("id","id"),("app_id","appId"),("name","name"),("desired_state","desiredState"),("config","config"),("created_at","createdAt"),("updated_at","updatedAt")])).collect::<Vec<_>>()})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn create_app_environment(State(state): State<AppState>, Path(id): Path<String>, Json(payload): Json<serde_json::Value>) -> Response {
+    let name = payload.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    if name.is_empty() || name.len() > 63 { return (StatusCode::BAD_REQUEST, Json(json!({"error":"name required (1-63 chars)"}))).into_response(); }
+    let desired_state = payload.get("desiredState").and_then(|v| v.as_str()).unwrap_or("RUNNING");
+    let config = payload.get("config").cloned().unwrap_or_else(|| json!({}));
+    match state.db.create_app_environment(&id, name, desired_state, &config).await {
+        Ok(row) => Json(row_json(&row, &[("id","id"),("app_id","appId"),("name","name"),("desired_state","desiredState"),("config","config"),("created_at","createdAt"),("updated_at","updatedAt")])).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn list_app_domains(State(state): State<AppState>, Query(q): Query<HashMap<String,String>>) -> Response {
+    let app_id = q.get("appId").map(|s| s.as_str());
+    match state.db.list_app_domains(app_id).await {
+        Ok(rows) => Json(json!({"domains": rows.iter().map(|r| row_json(r, &[("domain_id","domainId"),("app_id","appId"),("environment_name","environmentName"),("hostname","hostname"),("path_prefix","pathPrefix"),("target_port","targetPort"),("tls_mode","tlsMode"),("enabled","enabled"),("created_at","createdAt"),("updated_at","updatedAt")])).collect::<Vec<_>>()})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn create_app_domain(State(state): State<AppState>, Json(payload): Json<serde_json::Value>) -> Response {
+    let app_id = payload.get("appId").and_then(|v| v.as_str()).unwrap_or("");
+    let env = payload.get("environmentName").and_then(|v| v.as_str()).unwrap_or("default");
+    let hostname = payload.get("hostname").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase();
+    let path_prefix = payload.get("pathPrefix").and_then(|v| v.as_str()).unwrap_or("/");
+    let target_port = payload.get("targetPort").and_then(|v| v.as_i64()).unwrap_or(80) as i32;
+    let tls_mode = payload.get("tlsMode").and_then(|v| v.as_str()).unwrap_or("managed");
+    if app_id.is_empty() || hostname.is_empty() { return (StatusCode::BAD_REQUEST, Json(json!({"error":"appId and hostname required"}))).into_response(); }
+    if !hostname.chars().all(|c| c.is_ascii_alphanumeric() || c=='.' || c=='-') { return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid hostname"}))).into_response(); }
+    match state.db.create_app_domain(app_id, env, &hostname, path_prefix, target_port, tls_mode).await {
+        Ok(row) => {
+            // also upsert desired ingress route (target host resolved later by leader)
+            let _ = state.db.upsert_ingress_route(app_id, env, &hostname, path_prefix, None, target_port, None, true, "api").await;
+            Json(row_json(&row, &[("domain_id","domainId"),("app_id","appId"),("environment_name","environmentName"),("hostname","hostname"),("path_prefix","pathPrefix"),("target_port","targetPort"),("tls_mode","tlsMode"),("enabled","enabled"),("created_at","createdAt"),("updated_at","updatedAt")])).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn list_ingress_routes(State(state): State<AppState>) -> Response {
+    match state.db.list_ingress_routes().await {
+        Ok(rows) => Json(json!({"routes": rows.iter().map(|r| row_json(r, &[("route_id","routeId"),("app_id","appId"),("environment_name","environmentName"),("hostname","hostname"),("path_prefix","pathPrefix"),("target_host","targetHost"),("target_port","targetPort"),("target_node_id","targetNodeId"),("enabled","enabled"),("source","source"),("leader_generation","leaderGeneration"),("created_at","createdAt"),("updated_at","updatedAt")])).collect::<Vec<_>>()})).into_response(),
+        Err(_) => db_unavailable(),
+    }
+}
+
+pub async fn create_deployment_request(State(state): State<AppState>, Json(payload): Json<serde_json::Value>) -> Response {
+    let app_id = payload.get("appId").and_then(|v| v.as_str()).unwrap_or("");
+    let env = payload.get("environmentName").and_then(|v| v.as_str()).unwrap_or("default");
+    let source_type = payload.get("sourceType").and_then(|v| v.as_str()).unwrap_or("manual");
+    let source_ref = payload.get("sourceRef").and_then(|v| v.as_str());
+    let commit_sha = payload.get("commitSha").and_then(|v| v.as_str());
+    let requested_by = payload.get("requestedBy").and_then(|v| v.as_str());
+    let payload_body = payload.get("payload").cloned().unwrap_or_else(|| json!({}));
+    if app_id.is_empty() { return (StatusCode::BAD_REQUEST, Json(json!({"error":"appId required"}))).into_response(); }
+    let idempotency_key = payload.get("idempotencyKey").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| format!("manual:{}:{}:{}", app_id, env, uuid::Uuid::new_v4()));
+    match state.db.create_deployment_request(app_id, env, source_type, source_ref, commit_sha, requested_by, &idempotency_key, &payload_body).await {
+        Ok(row) => (StatusCode::ACCEPTED, Json(row_json(&row, &[("request_id","requestId"),("app_id","appId"),("environment_name","environmentName"),("source_type","sourceType"),("source_ref","sourceRef"),("commit_sha","commitSha"),("image_ref","imageRef"),("status","status"),("requested_by","requestedBy"),("leader_generation","leaderGeneration"),("claimed_by","claimedBy"),("idempotency_key","idempotencyKey"),("payload","payload"),("result","result"),("error","error"),("created_at","createdAt"),("updated_at","updatedAt"),("started_at","startedAt"),("finished_at","finishedAt")]))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn list_deployment_requests(State(state): State<AppState>, Query(q): Query<HashMap<String,String>>) -> Response {
+    let app_id = q.get("appId").map(|s| s.as_str());
+    let limit = clamp_limit(q.get("limit").cloned(), 50, 200);
+    match state.db.list_deployment_requests(app_id, limit).await {
+        Ok(rows) => Json(json!({"requests": rows.iter().map(|r| row_json(r, &[("request_id","requestId"),("app_id","appId"),("environment_name","environmentName"),("source_type","sourceType"),("source_ref","sourceRef"),("commit_sha","commitSha"),("image_ref","imageRef"),("status","status"),("requested_by","requestedBy"),("leader_generation","leaderGeneration"),("claimed_by","claimedBy"),("idempotency_key","idempotencyKey"),("payload","payload"),("result","result"),("error","error"),("created_at","createdAt"),("updated_at","updatedAt"),("started_at","startedAt"),("finished_at","finishedAt")])).collect::<Vec<_>>()})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}

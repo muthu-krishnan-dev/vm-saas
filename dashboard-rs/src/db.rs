@@ -791,6 +791,99 @@ impl Db {
     pub async fn list_placements(&self, app_id: &str) -> Result<Vec<Row>, String> {
         self.application_placements(app_id).await
     }
+
+    pub async fn list_app_environments(&self, app_id: &str) -> Result<Vec<Row>, String> {
+        let app_uuid = uuid::Uuid::parse_str(app_id).map_err(|e| format!("invalid app_id: {e}"))?;
+        let client = self.registry().await?;
+        let sql = format!(
+            "SELECT id, app_id, name, desired_state, config, created_at, updated_at FROM {}.application_environments WHERE app_id=$1 ORDER BY name",
+            self.registry_schema
+        );
+        client.query(&sql, &[&app_uuid]).await.map_err(db_err)
+    }
+
+    pub async fn create_app_environment(&self, app_id: &str, name: &str, desired_state: &str, config: &serde_json::Value) -> Result<Row, String> {
+        let app_uuid = uuid::Uuid::parse_str(app_id).map_err(|e| format!("invalid app_id: {e}"))?;
+        let client = self.registry().await?;
+        let sql = format!(
+            "INSERT INTO {}.application_environments (app_id,name,desired_state,config) VALUES ($1,$2,$3,$4::jsonb) \
+             ON CONFLICT (app_id,name) DO UPDATE SET desired_state=EXCLUDED.desired_state, config=EXCLUDED.config, updated_at=now() \
+             RETURNING id, app_id, name, desired_state, config, created_at, updated_at",
+            self.registry_schema
+        );
+        client.query_one(&sql, &[&app_uuid, &name, &desired_state, config]).await.map_err(db_err)
+    }
+
+    pub async fn list_app_domains(&self, app_id: Option<&str>) -> Result<Vec<Row>, String> {
+        let client = self.registry().await?;
+        let app_uuid = match app_id { Some(v) => Some(uuid::Uuid::parse_str(v).map_err(|e| format!("invalid app_id: {e}"))?), None => None };
+        let sql = format!(
+            "SELECT domain_id, app_id, environment_name, hostname, path_prefix, target_port, tls_mode, enabled, created_at, updated_at \
+             FROM {}.application_domains WHERE ($1::uuid IS NULL OR app_id=$1::uuid) ORDER BY hostname",
+            self.registry_schema
+        );
+        client.query(&sql, &[&app_uuid]).await.map_err(db_err)
+    }
+
+    pub async fn create_app_domain(&self, app_id: &str, environment_name: &str, hostname: &str, path_prefix: &str, target_port: i32, tls_mode: &str) -> Result<Row, String> {
+        let app_uuid = uuid::Uuid::parse_str(app_id).map_err(|e| format!("invalid app_id: {e}"))?;
+        let client = self.registry().await?;
+        let sql = format!(
+            "INSERT INTO {}.application_domains (app_id, environment_name, hostname, path_prefix, target_port, tls_mode, enabled) \
+             VALUES ($1,$2,$3,$4,$5,$6,true) \
+             ON CONFLICT (hostname, path_prefix) DO UPDATE SET app_id=EXCLUDED.app_id, environment_name=EXCLUDED.environment_name, target_port=EXCLUDED.target_port, tls_mode=EXCLUDED.tls_mode, enabled=true, updated_at=now() \
+             RETURNING domain_id, app_id, environment_name, hostname, path_prefix, target_port, tls_mode, enabled, created_at, updated_at",
+            self.registry_schema
+        );
+        client.query_one(&sql, &[&app_uuid, &environment_name, &hostname, &path_prefix, &target_port, &tls_mode]).await.map_err(db_err)
+    }
+
+    pub async fn list_ingress_routes(&self) -> Result<Vec<Row>, String> {
+        let client = self.control().await?;
+        let sql = format!(
+            "SELECT route_id, app_id, environment_name, hostname, path_prefix, target_host, target_port, target_node_id, enabled, source, leader_generation, created_at, updated_at \
+             FROM {}.ingress_desired_routes ORDER BY hostname, path_prefix",
+            self.control_schema
+        );
+        client.query(&sql, &[]).await.map_err(db_err)
+    }
+
+    pub async fn upsert_ingress_route(&self, app_id: &str, environment_name: &str, hostname: &str, path_prefix: &str, target_host: Option<&str>, target_port: i32, target_node_id: Option<&str>, enabled: bool, source: &str) -> Result<Row, String> {
+        let app_uuid = uuid::Uuid::parse_str(app_id).map_err(|e| format!("invalid app_id: {e}"))?;
+        let client = self.control().await?;
+        let sql = format!(
+            "INSERT INTO {}.ingress_desired_routes (app_id, environment_name, hostname, path_prefix, target_host, target_port, target_node_id, enabled, source) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) \
+             ON CONFLICT (hostname, path_prefix) DO UPDATE SET app_id=EXCLUDED.app_id, environment_name=EXCLUDED.environment_name, target_host=EXCLUDED.target_host, target_port=EXCLUDED.target_port, target_node_id=EXCLUDED.target_node_id, enabled=EXCLUDED.enabled, source=EXCLUDED.source, updated_at=now() \
+             RETURNING route_id, app_id, environment_name, hostname, path_prefix, target_host, target_port, target_node_id, enabled, source, leader_generation, created_at, updated_at",
+            self.control_schema
+        );
+        client.query_one(&sql, &[&app_uuid, &environment_name, &hostname, &path_prefix, &target_host, &target_port, &target_node_id, &enabled, &source]).await.map_err(db_err)
+    }
+
+    pub async fn create_deployment_request(&self, app_id: &str, environment_name: &str, source_type: &str, source_ref: Option<&str>, commit_sha: Option<&str>, requested_by: Option<&str>, idempotency_key: &str, payload: &serde_json::Value) -> Result<Row, String> {
+        let app_uuid = uuid::Uuid::parse_str(app_id).map_err(|e| format!("invalid app_id: {e}"))?;
+        let client = self.control().await?;
+        let sql = format!(
+            "INSERT INTO {}.deployment_requests (app_id, environment_name, source_type, source_ref, commit_sha, requested_by, idempotency_key, payload) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb) \
+             ON CONFLICT (idempotency_key) DO UPDATE SET updated_at=now() \
+             RETURNING request_id, app_id, environment_name, source_type, source_ref, commit_sha, image_ref, status, requested_by, leader_generation, claimed_by, idempotency_key, payload, result, error, created_at, updated_at, started_at, finished_at",
+            self.control_schema
+        );
+        client.query_one(&sql, &[&app_uuid, &environment_name, &source_type, &source_ref, &commit_sha, &requested_by, &idempotency_key, payload]).await.map_err(db_err)
+    }
+
+    pub async fn list_deployment_requests(&self, app_id: Option<&str>, limit: i64) -> Result<Vec<Row>, String> {
+        let client = self.control().await?;
+        let app_uuid = match app_id { Some(v) => Some(uuid::Uuid::parse_str(v).map_err(|e| format!("invalid app_id: {e}"))?), None => None };
+        let sql = format!(
+            "SELECT request_id, app_id, environment_name, source_type, source_ref, commit_sha, image_ref, status, requested_by, leader_generation, claimed_by, idempotency_key, payload, result, error, created_at, updated_at, started_at, finished_at \
+             FROM {}.deployment_requests WHERE ($1::uuid IS NULL OR app_id=$1::uuid) ORDER BY created_at DESC LIMIT $2",
+            self.control_schema
+        );
+        client.query(&sql, &[&app_uuid, &limit]).await.map_err(db_err)
+    }
 }
 
 fn db_err<E: std::fmt::Debug + std::fmt::Display>(e: E) -> String {
