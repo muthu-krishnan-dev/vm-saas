@@ -134,6 +134,7 @@ deploy_vm() {
     run "cp $RELEASE_DIR/fleet-dashboard $RELEASE_DIR/coordinator_worker $DEPLOY_ROOT/dashboard-rs/target/release/"
     run "chmod +x $DEPLOY_ROOT/dashboard-rs/target/release/fleet-dashboard $DEPLOY_ROOT/dashboard-rs/target/release/coordinator_worker"
   else
+    run "$scp_cmd $ROOT/scripts/*.py $user@$host:$DEPLOY_ROOT/scripts/"
     run "$scp_cmd $RELEASE_DIR/fleet-dashboard $RELEASE_DIR/coordinator_worker $user@$host:$DEPLOY_ROOT/dashboard-rs/target/release/"
     run "$ssh_cmd 'chmod +x $DEPLOY_ROOT/dashboard-rs/target/release/fleet-dashboard $DEPLOY_ROOT/dashboard-rs/target/release/coordinator_worker'"
   fi
@@ -141,6 +142,7 @@ deploy_vm() {
   # Install systemd units
   run "$ssh_cmd 'sudo tee /etc/systemd/system/dashboard-api.service >/dev/null' < $ROOT/deploy/systemd/dashboard-api.service"
   run "$ssh_cmd 'sudo tee /etc/systemd/system/coordinator-worker.service >/dev/null' < $ROOT/deploy/systemd/coordinator-worker.service"
+  run "$ssh_cmd 'sudo tee /etc/systemd/system/app-platform.service >/dev/null' < $ROOT/deploy/systemd/app-platform.service"
   run "$ssh_cmd 'sudo systemctl daemon-reload'"
 
   # Enable + start dashboard API (read-only, always on)
@@ -151,8 +153,10 @@ deploy_vm() {
   # only the lease holder will actually execute operations.
   if [[ $LEADER_ONLY -eq 1 || $name == "sleepy_crane" ]]; then
     run "$ssh_cmd 'sudo systemctl enable --now coordinator-worker.service'"
+    run "$ssh_cmd 'sudo systemctl enable --now app-platform.service'"
   else
     run "$ssh_cmd 'sudo systemctl disable --now coordinator-worker.service 2>/dev/null || true'"
+    run "$ssh_cmd 'sudo systemctl disable --now app-platform.service 2>/dev/null || true'"
   fi
 
   echo "Deployed orchestration workers to $name"
@@ -172,5 +176,6 @@ done
 echo "=== Orchestration worker deployment complete ==="
 echo "Dashboard API:  dashboard-api.service (read-only, on all VMs)"
 echo "Coordinator:    coordinator-worker.service (leader-fenced, on leader VM)"
+echo "App platform:  app-platform.service (leader-fenced bridge + ingress reconcile)"
 echo "Verify:         curl http://<vm>:8099/api/v1/applications  (requires auth)"
-echo "Logs:           journalctl -u dashboard-api.service -u coordinator-worker.service"
+echo "Logs:           journalctl -u dashboard-api.service -u coordinator-worker.service -u app-platform.service"

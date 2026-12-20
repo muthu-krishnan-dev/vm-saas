@@ -1,5 +1,5 @@
 [Unit]
-Description=Fleet Dashboard API (Rust, read-only)
+Description=Fleet Dashboard API (Rust, authenticated control plane)
 Documentation=file:///data/home/infra-management/docs/orchestration_plan.md
 After=network-online.target
 Wants=network-online.target
@@ -15,7 +15,7 @@ Restart=on-failure
 RestartSec=5
 StandardOutput=journal
 StandardError=journal
-# Read-only API: no write methods, no mutation endpoints
+# Authenticated API: app platform writes persist desired state only
 CapabilityBoundingSet=
 NoNewPrivileges=true
 ProtectSystem=strict

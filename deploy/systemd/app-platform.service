@@ -1,0 +1,27 @@
+[Unit]
+Description=Fleet Application Platform Leader Service
+Documentation=file:///data/home/infra-management/docs/application-platform-phase0-assessment.md
+After=network-online.target dashboard-api.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=fleetmon
+WorkingDirectory=/data/home/fleetmon/dashboard
+Environment=PYTHONUNBUFFERED=1
+Environment=APP_PLATFORM_OUTPUT=/data/home/fleetmon/dashboard/state/caddy-apps.json
+EnvironmentFile=/data/home/fleetmon/dashboard/secrets/dashboard.env
+ExecStart=/usr/bin/python3 /data/home/fleetmon/dashboard/scripts/app_platform_service.py --poll-seconds 15 --output /data/home/fleetmon/dashboard/state/caddy-apps.json
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+# Leader-fenced by the existing controller lease. DNS apply requires explicit
+# APP_DNS_CLOUDFLARE_ENABLED and APP_DNS_CLOUDFLARE_APPLY in the environment.
+CapabilityBoundingSet=
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/data/home/fleetmon/dashboard/logs /data/home/fleetmon/dashboard/state
+
+[Install]
+WantedBy=multi-user.target
