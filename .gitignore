@@ -35,6 +35,8 @@ session-*.md
 !inventory/group_vars/all/vault.example.yml
 # Playwright CLI output (may contain credentials)
 .playwright-cli/
+.playwright/
+.claude/skills/
 
 # Rust
 dashboard-rs/target/

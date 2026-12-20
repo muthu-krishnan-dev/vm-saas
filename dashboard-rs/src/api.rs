@@ -3,11 +3,11 @@ use std::collections::{BTreeMap, HashMap};
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    Json,
+    response::{IntoResponse, Response, Json},
 };
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
+use uuid::Uuid;
 
 use crate::{auth, models::{LoginRequest, NodeRow, NodeView}, util::{clamp_limit, iso, now, parse_offset}, AppState};
 
@@ -444,6 +444,360 @@ pub async fn application_events(State(state): State<AppState>, Path(id): Path<St
         }
         Err(_) => db_unavailable(),
     }
+}
+
+// ── Cluster-wide read API (Phase H9) ─────────────────────────────────────
+
+pub async fn deployments(State(state): State<AppState>, Query(q): Query<HashMap<String,String>>) -> Response {
+    let limit = clamp_limit(q.get("limit").cloned(), 50, 500);
+    let status = q.get("status").map(|s| s.as_str());
+    match state.db.deployment_operations(None, status, limit).await {
+        Ok(rows) => {
+            let items: Vec<Value> = rows.into_iter().map(|r| {
+                let payload: Value = r.try_get::<_, Value>("payload").unwrap_or_else(|_| json!({}));
+                json!({
+                    "operationId": r.try_get::<_, uuid::Uuid>("operation_id").ok().map(|v| v.to_string()).unwrap_or_default(),
+                    "appId": r.try_get::<_, uuid::Uuid>("app_id").ok().map(|v| v.to_string()).unwrap_or_default(),
+                    "replicaIndex": r.try_get::<_, i32>("replica_index").unwrap_or(0),
+                    "nodeId": r.try_get::<_, String>("node_id").unwrap_or_default(),
+                    "operationType": r.try_get::<_, String>("operation_type").unwrap_or_default(),
+                    "status": r.try_get::<_, String>("status").unwrap_or_default(),
+                    "priority": r.try_get::<_, i32>("priority").unwrap_or(0),
+                    "configHash": r.try_get::<_, String>("config_hash").unwrap_or_default(),
+                    "payload": payload,
+                    "claimedBy": r.try_get::<_, Option<String>>("claimed_by").ok().flatten(),
+                    "attempts": r.try_get::<_, i32>("attempts").unwrap_or(0),
+                    "lastError": r.try_get::<_, Option<String>>("last_error").ok().flatten(),
+                    "createdAt": iso(r.try_get::<_, DateTime<Utc>>("created_at").ok()),
+                    "updatedAt": iso(r.try_get::<_, DateTime<Utc>>("updated_at").ok()),
+                    "finishedAt": iso(r.try_get::<_, Option<DateTime<Utc>>>("finished_at").ok().flatten()),
+                })
+            }).collect();
+            Json(json!({"generated_at": iso(Some(now())), "deployments": items, "count": items.len()})).into_response()
+        }
+        Err(_) => db_unavailable(),
+    }
+}
+
+pub async fn events(State(state): State<AppState>, Query(q): Query<HashMap<String,String>>) -> Response {
+    let limit = clamp_limit(q.get("limit").cloned(), 50, 500);
+    match state.db.list_events(None, limit).await {
+        Ok(rows) => {
+            let items: Vec<Value> = rows.into_iter().map(|r| {
+                json!({
+                    "eventId": r.try_get::<_, i64>("event_id").ok(),
+                    "appId": r.try_get::<_, uuid::Uuid>("app_id").ok().map(|v| v.to_string()).unwrap_or_default(),
+                    "replicaIndex": r.try_get::<_, Option<i32>>("replica_index").ok().flatten(),
+                    "event": r.try_get::<_, String>("event").unwrap_or_default(),
+                    "detail": r.try_get::<_, Value>("detail").unwrap_or_else(|_| json!({})),
+                    "actor": r.try_get::<_, Option<String>>("actor").ok().flatten(),
+                    "createdAt": iso(r.try_get::<_, DateTime<Utc>>("created_at").ok()),
+                })
+            }).collect();
+            Json(json!({"generated_at": iso(Some(now())), "events": items, "count": items.len()})).into_response()
+        }
+        Err(_) => db_unavailable(),
+    }
+}
+
+// ── Application write API (Phase H) ─────────────────────────────────────
+
+fn validate_app_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() < 2 || name.len() > 128 {
+        return Err("application name must be between 2 and 128 characters".to_string());
+    }
+    if !name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
+        return Err("application name may only contain alphanumeric characters, hyphens and underscores".to_string());
+    }
+    Ok(())
+}
+
+fn validate_app_image(image: &str) -> Result<(), String> {
+    if image.is_empty() || image.len() > 512 {
+        return Err("image must be between 1 and 512 characters".to_string());
+    }
+    Ok(())
+}
+
+fn redact_spec_for_response(spec: &Value) -> Value {
+    match spec {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if k == "environment" || k == "secretRefs" {
+                    continue;
+                }
+                out.insert(k.clone(), v.clone());
+            }
+            if let Some(env_keys) = spec.get("environment").and_then(|v| v.as_object()) {
+                out.insert("environmentKeys".to_string(), Value::Array(env_keys.keys().map(|k| Value::String(k.clone())).collect()));
+            }
+            if let Some(secret_keys) = spec.get("secretRefs").and_then(|v| v.as_object()) {
+                out.insert("secretRefKeys".to_string(), Value::Array(secret_keys.keys().map(|k| Value::String(k.clone())).collect()));
+            }
+            Value::Object(out)
+        }
+        _ => json!({}),
+    }
+}
+
+pub async fn create_application(
+    State(state): State<AppState>,
+    axum::extract::Json(payload): axum::extract::Json<serde_json::Value>,
+) -> Response {
+    let name = payload.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let description = payload.get("description").and_then(|v| v.as_str()).unwrap_or("");
+    let environment = payload.get("environment").and_then(|v| v.as_str()).unwrap_or("default");
+    let app_type = payload.get("appType").and_then(|v| v.as_str()).unwrap_or("SERVICE");
+    let image = payload.get("image").and_then(|v| v.as_str()).unwrap_or("");
+    let spec = payload.get("spec").cloned().unwrap_or_else(|| json!({}));
+    let config_hash = payload.get("configHash").and_then(|v| v.as_str()).unwrap_or("");
+    let secret_refs = payload.get("secretRefs").cloned().unwrap_or_else(|| json!({}));
+    let desired_state = payload.get("desiredState").and_then(|v| v.as_str()).unwrap_or("RUNNING");
+
+    if let Err(e) = validate_app_name(name) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
+    }
+    if let Err(e) = validate_app_image(image) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
+    }
+
+    let app_id = Uuid::new_v4();
+    let config_hash = if config_hash.is_empty() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        image.hash(&mut hasher);
+        spec.hash(&mut hasher);
+        format!("{:x}", hasher.finish())
+    } else {
+        config_hash.to_string()
+    };
+
+    match state.db.create_application(
+        &app_id,
+        environment,
+        name,
+        description,
+        app_type,
+        image,
+        &spec,
+        &config_hash,
+        &secret_refs,
+        desired_state,
+    ).await {
+        Ok(row) => {
+            let app_id_str = row.try_get::<_, uuid::Uuid>("app_id").ok().map(|v| v.to_string()).unwrap_or_default();
+            let _ = state.db.record_event(
+                &app_id_str,
+                None,
+                "application_registered",
+                &json!({"name": name, "image": image}),
+                None,
+                None,
+            ).await;
+            Json(json!({
+                "appId": app_id_str,
+                "environment": row.try_get::<_, String>("environment").unwrap_or_default(),
+                "name": row.try_get::<_, String>("name").unwrap_or_default(),
+                "description": row.try_get::<_, String>("description").unwrap_or_default(),
+                "appType": row.try_get::<_, String>("app_type").unwrap_or_default(),
+                "image": row.try_get::<_, String>("image").unwrap_or_default(),
+                "spec": redact_spec_for_response(&spec),
+                "desiredState": row.try_get::<_, String>("desired_state").unwrap_or_default(),
+                "configVersion": row.try_get::<_, i64>("config_version").unwrap_or(0),
+                "createdAt": iso(row.try_get::<_, DateTime<Utc>>("created_at").ok()),
+                "updatedAt": iso(row.try_get::<_, DateTime<Utc>>("updated_at").ok()),
+            })).into_response()
+        }
+        Err(e) => {
+            if e.contains("unique") || e.contains("duplicate") {
+                (StatusCode::CONFLICT, Json(json!({"error":"application with this name already exists in environment"}))).into_response()
+            } else {
+                (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"failed to create application"}))).into_response()
+            }
+        }
+    }
+}
+
+pub async fn update_application(
+    State(state): State<AppState>,
+    axum::extract::Json(payload): axum::extract::Json<serde_json::Value>,
+) -> Response {
+    let id = payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    if id.is_empty() || id.contains('/') {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"application id required in body"}))).into_response();
+    }
+    let name = payload.get("name").and_then(|v| v.as_str());
+    let description = payload.get("description").and_then(|v| v.as_str());
+    let image = payload.get("image").and_then(|v| v.as_str());
+    let spec = payload.get("spec").cloned();
+    let config_hash = payload.get("configHash").and_then(|v| v.as_str());
+    let secret_refs = payload.get("secretRefs").cloned();
+    let desired_state = payload.get("desiredState").and_then(|v| v.as_str());
+
+    if let Some(n) = name {
+        if let Err(e) = validate_app_name(n) {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
+        }
+    }
+    if let Some(i) = image {
+        if let Err(e) = validate_app_image(i) {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
+        }
+    }
+
+    match state.db.update_application(
+        &id,
+        name,
+        description,
+        image,
+        spec.as_ref(),
+        config_hash,
+        secret_refs.as_ref(),
+        desired_state,
+    ).await {
+        Ok(Some(row)) => {
+            let app_id_str = row.try_get::<_, uuid::Uuid>("app_id").ok().map(|v| v.to_string()).unwrap_or_default();
+            let spec: Value = row.try_get::<_, Value>("spec").unwrap_or_else(|_| json!({}));
+            Json(json!({
+                "appId": app_id_str,
+                "environment": row.try_get::<_, String>("environment").unwrap_or_default(),
+                "name": row.try_get::<_, String>("name").unwrap_or_default(),
+                "description": row.try_get::<_, String>("description").unwrap_or_default(),
+                "appType": row.try_get::<_, String>("app_type").unwrap_or_default(),
+                "image": row.try_get::<_, String>("image").unwrap_or_default(),
+                "spec": redact_spec_for_response(&spec),
+                "desiredState": row.try_get::<_, String>("desired_state").unwrap_or_default(),
+                "configVersion": row.try_get::<_, i64>("config_version").unwrap_or(0),
+                "createdAt": iso(row.try_get::<_, DateTime<Utc>>("created_at").ok()),
+                "updatedAt": iso(row.try_get::<_, DateTime<Utc>>("updated_at").ok()),
+            })).into_response()
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({"error":"application not found"}))).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"failed to update application"}))).into_response(),
+    }
+}
+
+pub async fn delete_application(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    if id.is_empty() || id.contains('/') {
+        return (StatusCode::NOT_FOUND, Json(json!({"error":"not found"}))).into_response();
+    }
+    match state.db.soft_delete_application(&id).await {
+        Ok(true) => {
+            let _ = state.db.record_event(
+                &id,
+                None,
+                "application_removed",
+                &json!({"action": "soft_delete"}),
+                None,
+                None,
+            ).await;
+            Json(json!({"ok": true, "message": "application marked for removal"})).into_response()
+        }
+        Ok(false) => (StatusCode::NOT_FOUND, Json(json!({"error":"application not found"}))).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"failed to delete application"}))).into_response(),
+    }
+}
+
+async fn create_deployment_control_operation(
+    state: &AppState,
+    app_id: &str,
+    operation_type: &str,
+    requested_by: Option<&str>,
+) -> Response {
+    if app_id.is_empty() || app_id.contains('/') {
+        return (StatusCode::NOT_FOUND, Json(json!({"error":"not found"}))).into_response();
+    }
+    // Verify the application exists.
+    match state.db.application_by_id(app_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error":"application not found"}))).into_response(),
+        Err(_) => return db_unavailable(),
+    }
+
+    let operation_id = Uuid::new_v4();
+    let idempotency_key = format!("app-ctrl:{}:{}:{}", app_id, operation_type, operation_id);
+    // Fetch app for config_hash.
+    let row = match state.db.application_by_id(app_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error":"application not found"}))).into_response(),
+        Err(_) => return db_unavailable(),
+    };
+    let config_hash: String = row.try_get::<_, String>("config_hash").unwrap_or_default();
+    let app_uuid: uuid::Uuid = row.try_get::<_, uuid::Uuid>("app_id").unwrap_or_default();
+    let payload = json!({
+        "operationId": operation_id,
+        "operationType": operation_type,
+        "appId": app_id,
+        "requestedBy": requested_by,
+    });
+
+    match state.db.create_operation_if_absent(
+        &operation_id.to_string(),
+        &app_uuid.to_string(),
+        0,
+        None as Option<&str>,
+        operation_type,
+        100,
+        &idempotency_key,
+        &config_hash,
+        &payload,
+        requested_by,
+    ).await {
+        Ok(Some(_)) => {
+            let _ = state.db.record_event(
+                app_id,
+                None,
+                &format!("deployment_{}", operation_type.to_lowercase()),
+                &json!({"operationType": operation_type}),
+                requested_by,
+                None,
+            ).await;
+            Json(json!({
+                "operationId": operation_id,
+                "appId": app_id,
+                "operationType": operation_type,
+                "status": "PENDING",
+                "idempotencyKey": idempotency_key,
+            })).into_response()
+        }
+        Ok(None) => {
+            (StatusCode::CONFLICT, Json(json!({"error":"a deployment operation is already in progress for this application"}))).into_response()
+        }
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"failed to create deployment operation"}))).into_response(),
+    }
+}
+
+pub async fn deploy_application(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    create_deployment_control_operation(&state, &id, "DEPLOY", None).await
+}
+
+pub async fn stop_application(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    create_deployment_control_operation(&state, &id, "STOP", None).await
+}
+
+pub async fn restart_application(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    create_deployment_control_operation(&state, &id, "RESTART", None).await
+}
+
+pub async fn update_application_deploy(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    create_deployment_control_operation(&state, &id, "DEPLOY", None).await
 }
 
 async fn build_node_views(state: &AppState) -> Result<(Vec<NodeView>, Value, Option<Value>, Vec<NodeRow>), String> {

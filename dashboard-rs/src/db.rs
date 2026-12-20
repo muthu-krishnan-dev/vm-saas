@@ -245,6 +245,106 @@ impl Db {
         client.query(&sql, &[&app_id]).await.map_err(db_err)
     }
 
+    pub async fn create_application(
+        &self,
+        app_id: &uuid::Uuid,
+        environment: &str,
+        name: &str,
+        description: &str,
+        app_type: &str,
+        image: &str,
+        spec: &serde_json::Value,
+        config_hash: &str,
+        secret_refs: &serde_json::Value,
+        desired_state: &str,
+    ) -> Result<Row, String> {
+        let client = self.registry().await?;
+        let sql = format!(
+            "INSERT INTO {}.applications \
+               (app_id, environment, name, description, app_type, image, spec, config_hash, secret_refs, desired_state) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9::jsonb, $10) \
+             RETURNING app_id, environment, name, description, app_type, image, spec, config_hash, secret_refs, desired_state, config_version, created_at, updated_at, deleted_at",
+            self.registry_schema
+        );
+        let row = client
+            .query_one(
+                &sql,
+                &[
+                    app_id,
+                    &environment,
+                    &name,
+                    &description,
+                    &app_type,
+                    &image,
+                    spec,
+                    &config_hash,
+                    secret_refs,
+                    &desired_state,
+                ],
+            )
+            .await
+            .map_err(db_err)?;
+        Ok(row)
+    }
+
+    pub async fn update_application(
+        &self,
+        app_id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+        image: Option<&str>,
+        spec: Option<&serde_json::Value>,
+        config_hash: Option<&str>,
+        secret_refs: Option<&serde_json::Value>,
+        desired_state: Option<&str>,
+    ) -> Result<Option<Row>, String> {
+        let client = self.registry().await?;
+        // Verify existence first and fetch current values for merge.
+        let existing = self.application_by_id(app_id).await?;
+        let Some(existing_row) = existing else { return Ok(None); };
+
+        let app_type: String = existing_row.try_get::<_, String>("app_type").unwrap_or_default();
+        let name: String = name.map(|s| s.to_string()).unwrap_or_else(|| existing_row.try_get::<_, String>("name").unwrap_or_default());
+        let description: String = description.map(|s| s.to_string()).unwrap_or_else(|| existing_row.try_get::<_, String>("description").unwrap_or_default());
+        let image: String = image.map(|s| s.to_string()).unwrap_or_else(|| existing_row.try_get::<_, String>("image").unwrap_or_default());
+        let spec: serde_json::Value = spec.cloned().unwrap_or_else(|| existing_row.try_get::<_, serde_json::Value>("spec").unwrap_or_else(|_| serde_json::json!({})));
+        let config_hash: String = config_hash.map(|s| s.to_string()).unwrap_or_else(|| existing_row.try_get::<_, String>("config_hash").unwrap_or_default());
+        let secret_refs: serde_json::Value = secret_refs.cloned().unwrap_or_else(|| existing_row.try_get::<_, serde_json::Value>("secret_refs").unwrap_or_else(|_| serde_json::json!({})));
+        let desired_state: String = desired_state.map(|s| s.to_string()).unwrap_or_else(|| existing_row.try_get::<_, String>("desired_state").unwrap_or_default());
+
+        let sql = format!(
+            "UPDATE {}.applications SET name = $1, description = $2, app_type = $3, image = $4, spec = $5::jsonb, config_hash = $6, secret_refs = $7::jsonb, desired_state = $8, updated_at = now() WHERE app_id = $9 AND deleted_at IS NULL RETURNING app_id, environment, name, description, app_type, image, spec, config_hash, secret_refs, desired_state, config_version, created_at, updated_at, deleted_at",
+            self.registry_schema
+        );
+        let row = client.query_one(&sql, &[
+            &name,
+            &description,
+            &app_type,
+            &image,
+            &spec,
+            &config_hash,
+            &secret_refs,
+            &desired_state,
+            &app_id,
+        ]).await.map_err(db_err)?;
+        Ok(Some(row))
+    }
+
+    pub async fn soft_delete_application(&self, app_id: &str) -> Result<bool, String> {
+        let client = self.registry().await?;
+        let sql = format!(
+            "UPDATE {}.applications \
+               SET deleted_at = now(), updated_at = now() \
+             WHERE app_id = $1 AND deleted_at IS NULL",
+            self.registry_schema
+        );
+        let n = client
+            .execute(&sql, &[&app_id])
+            .await
+            .map_err(db_err)?;
+        Ok(n == 1)
+    }
+
     pub async fn deployment_operations(&self, app_id: Option<&str>, status: Option<&str>, limit: i64) -> Result<Vec<Row>, String> {
         let client = self.control().await?;
         let sql = format!(

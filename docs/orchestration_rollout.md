@@ -107,3 +107,64 @@ When explicitly requested:
 - `cargo build --release` — clean (dashboard-rs)
 - `cargo test` — 15 tests OK (6 coordinator + 9 reconciler)
 - `bash tests/run_all.sh` — PASS all tests (Python G1-G3 + full suite)
+- `npx tsc --noEmit` — clean (dashboard-next)
+- `npx next build` — clean (dashboard-next)
+
+## Phase H — Write API + H9 frontend screens
+
+### New API endpoints
+
+| Endpoint | Method | Purpose |
+|----------|--------|---------|
+| `/api/v1/applications` | POST | Create application |
+| `/api/v1/applications/update` | PATCH | Update application (ID in JSON body) |
+| `/api/v1/applications/:id` | DELETE | Soft delete application |
+| `/api/v1/applications/:id/deploy` | POST | Create deploy operation |
+| `/api/v1/applications/:id/stop` | POST | Create stop operation |
+| `/api/v1/applications/:id/restart` | POST | Create restart operation |
+| `/api/v1/applications/:id/update` | POST | Update application deploy config |
+| `/api/v1/deployments` | GET | Cluster-wide deployment operations |
+| `/api/v1/events` | GET | Cluster-wide events |
+
+All write endpoints require auth. Python leader remains authoritative for leadership/fencing/leases.
+
+### New Rust files (Phase H)
+| File | Purpose |
+|------|---------|
+| `dashboard-rs/src/api.rs` | Added `create_application`, `update_application`, `delete_application`, `deploy_application`, `stop_application`, `restart_application`, `update_application_deploy`, `create_deployment_control_operation` handlers + `validate_app_name`, `validate_app_image`, `redact_spec_for_response` helpers; added `deployments`, `events` cluster-wide handlers |
+| `dashboard-rs/src/db.rs` | Added `create_application`, `update_application`, `soft_delete_application` write methods |
+| `dashboard-rs/src/lib.rs` | Registered write routes + `/api/v1/deployments`, `/api/v1/events` routes |
+
+### New frontend files (Phase H)
+| File | Purpose |
+|------|---------|
+| `dashboard-next/app/applications/[id]/page.tsx` | Application details dynamic route |
+| `dashboard-next/app/deployments/page.tsx` | Deployments page |
+| `dashboard-next/app/events/page.tsx` | Events page |
+| `dashboard-next/app/images/page.tsx` | Images page |
+| `dashboard-next/app/volumes/page.tsx` | Volumes page |
+| `dashboard-next/app/scheduling/page.tsx` | Scheduling page |
+| `dashboard-next/components/sections/ApplicationWizard.tsx` | Multi-step create wizard |
+| `dashboard-next/components/sections/ApplicationDetail.tsx` | Application details with tabs |
+| `dashboard-next/components/sections/Deployments.tsx` | Cluster-wide deployments table |
+| `dashboard-next/components/sections/Events.tsx` | Cluster-wide events table |
+| `dashboard-next/components/sections/Images.tsx` | Container images derived from apps |
+| `dashboard-next/components/sections/Volumes.tsx` | Volumes derived from app specs |
+| `dashboard-next/components/sections/Scheduling.tsx` | Placements + node capacity |
+
+### Modified frontend files (Phase H)
+| File | Change |
+|------|--------|
+| `dashboard-next/components/DashboardShell.tsx` | Added deployments, events, images, volumes, scheduling nav items; applications section |
+| `dashboard-next/components/sections/Applications.tsx` | Applications list with search/filter/sort/stats/table |
+| `dashboard-next/app/applications/page.tsx` | Applications list route |
+| `dashboard-next/app/applications/new/page.tsx` | Create route using ApplicationWizard |
+
+### Safety constraints (unchanged)
+- No commits/pushes unless explicitly requested.
+- No live Neon migrations.
+- No VM wake, no SSH into deployment VMs.
+- No app deployment to real VMs.
+- No modification of running containers.
+- Dashboard stays read-only.
+- Tests use mocks/local/disposable environments only.

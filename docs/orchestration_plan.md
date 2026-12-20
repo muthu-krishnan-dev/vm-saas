@@ -69,3 +69,51 @@ Difference classes: `DESIRED_VS_ACTUAL_STATE_MISMATCH`, `MISSING_PLACEMENT`, `ST
 - No modification of running containers.
 - Dashboard stays read-only.
 - Tests use mocks/local/disposable environments only.
+
+## Phase H — Write API + H9 frontend screens
+
+### Rust write API (`dashboard-rs/src/api.rs`, `dashboard-rs/src/db.rs`, `dashboard-rs/src/lib.rs`)
+
+**db.rs:**
+- `create_application(name, description, environment, app_type, image, spec, config_hash, secret_refs, desired_state)` — insert + return app row
+- `update_application(app_id, fields...)` — full row merge (owned String/Value params)
+- `soft_delete_application(app_id)` — soft delete (sets deleted_at)
+
+**api.rs handlers:**
+- `POST /api/v1/applications` — create application (validated name/image, redacted spec in response)
+- `PATCH /api/v1/applications/update` — update application (ID in JSON body, field-by-field merge)
+- `DELETE /api/v1/applications/:id` — soft delete application
+- `POST /api/v1/applications/:id/deploy` — create deploy operation
+- `POST /api/v1/applications/:id/stop` — create stop operation
+- `POST /api/v1/applications/:id/restart` — create restart operation
+- `POST /api/v1/applications/:id/update` — update application deploy config
+- `POST /api/v1/deployment_control_operations` — create deployment control operation
+
+**Cluster-wide read API (H9):**
+- `GET /api/v1/deployments` — cluster-wide deployment operations (?status= filter)
+- `GET /api/v1/events` — cluster-wide events
+
+All write endpoints require auth (session cookie or DASHBOARD_TOKEN). Python leader remains authoritative for leadership/fencing/leases — Rust creates validated persistent requests consumed by the Python executor; Rust does not exec SSH/Docker directly.
+
+### Next.js 14 frontend (`dashboard-next/`)
+
+**Apps section:**
+- `/applications/` — list (search, status filter, sorting, stats cards, table) — `components/sections/Applications.tsx`
+- `/applications/new` — multi-step create wizard (7 steps: basic info, image, container config, resources, placement, replicas, review) — `components/sections/ApplicationWizard.tsx`
+- `/applications/[id]` — details (overview, containers, logs, deployments, resources, configuration, events tabs) — `components/sections/ApplicationDetail.tsx`
+
+**H9 screens:**
+- `/deployments` — cluster-wide deployment operations table — `components/sections/Deployments.tsx`
+- `/events` — cluster-wide events table — `components/sections/Events.tsx`
+- `/images` — container images derived from applications — `components/sections/Images.tsx`
+- `/volumes` — volumes derived from application specs — `components/sections/Volumes.tsx`
+- `/scheduling` — placements + node capacity — `components/sections/Scheduling.tsx`
+- `/fleet` — nodes/workers (existing) — `components/sections/Fleet.tsx`
+
+**Nav:** `DashboardShell.tsx` sidebar includes deployments, events, images, volumes, scheduling.
+
+### Validation & idempotency
+- `validate_app_name` — 2-128 chars, alphanumeric/hyphen/underscore
+- `validate_app_image` — 1-512 chars
+- `redact_spec_for_response` — strips environment values and secret refs from list responses
+- Idempotency via `idempotency_key` on deployment control operations (ON CONFLICT DO NOTHING)

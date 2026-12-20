@@ -56,12 +56,19 @@ pub async fn run_dashboard_server() {
         .route("/api/monitoring", get(api::monitoring))
         .route("/api/recovery", get(api::recovery))
         .route("/api/nodes/:id/observations", get(api::node_observations))
-        .route("/api/v1/applications", get(api::applications))
-        .route("/api/v1/applications/:id", get(api::application_by_id))
+        .route("/api/v1/applications", get(api::applications).post(api::create_application))
+        .route("/api/v1/applications/update", post(api::update_application))
+        .route("/api/v1/applications/:id", get(api::application_by_id).delete(api::delete_application))
         .route("/api/v1/applications/:id/operations", get(api::application_operations))
         .route("/api/v1/applications/:id/observations", get(api::application_observations_api))
         .route("/api/v1/applications/:id/reconciliations", get(api::application_reconciliations))
         .route("/api/v1/applications/:id/events", get(api::application_events))
+        .route("/api/v1/deployments", get(api::deployments))
+        .route("/api/v1/events", get(api::events))
+        .route("/api/v1/applications/:id/deploy", post(api::deploy_application))
+        .route("/api/v1/applications/:id/stop", post(api::stop_application))
+        .route("/api/v1/applications/:id/restart", post(api::restart_application))
+        .route("/api/v1/applications/:id/update", post(api::update_application_deploy))
         .fallback(api::api_not_found)
         .route_layer(middleware::from_fn_with_state(state.clone(), auth::require_auth))
         .route_layer(middleware::from_fn(reject_writes));
@@ -94,7 +101,7 @@ pub async fn run_dashboard_server() {
 
 async fn reject_writes(req: axum::http::Request<axum::body::Body>, next: middleware::Next) -> impl IntoResponse {
     match *req.method() {
-        Method::GET | Method::POST | Method::HEAD | Method::OPTIONS => next.run(req).await,
+        Method::GET | Method::POST | Method::PATCH | Method::DELETE | Method::HEAD | Method::OPTIONS => next.run(req).await,
         _ => (StatusCode::METHOD_NOT_ALLOWED, axum::Json(serde_json::json!({"error":"method not allowed (read-only API)"}))).into_response(),
     }
 }

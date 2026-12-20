@@ -85,6 +85,12 @@ export function useDashboardData<T>(url: string) {
 
 const sections = [
   { id: 'overview', label: 'Overview', icon: '📊' },
+  { id: 'applications', label: 'Applications', icon: '📦' },
+  { id: 'deployments', label: 'Deployments', icon: '🚀' },
+  { id: 'events', label: 'Events', icon: '📋' },
+  { id: 'images', label: 'Images', icon: '🐳' },
+  { id: 'volumes', label: 'Volumes', icon: '💾' },
+  { id: 'scheduling', label: 'Scheduling', icon: '📅' },
   { id: 'fleet', label: 'Fleet', icon: '🖥️' },
   { id: 'leadership', label: 'Leadership', icon: '👑' },
   { id: 'monitoring', label: 'Monitoring', icon: '📈' },
