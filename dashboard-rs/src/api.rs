@@ -327,8 +327,11 @@ pub async fn application_operations(State(state): State<AppState>, Path(id): Pat
     if id.is_empty() || id.contains('/') {
         return (StatusCode::NOT_FOUND, Json(json!({"error":"not found"}))).into_response();
     }
+    let Ok(app_id) = uuid::Uuid::parse_str(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({"error":"invalid application id"}))).into_response();
+    };
     let limit = clamp_limit(q.get("limit").cloned(), 50, 200);
-    match state.db.deployment_operations(Some(&id), None, limit).await {
+    match state.db.deployment_operations(Some(app_id), None, limit).await {
         Ok(rows) => {
             let items: Vec<Value> = rows.into_iter().map(|r| {
                 let payload: Value = r.try_get::<_, Value>("payload").unwrap_or_else(|_| json!({}));
@@ -425,8 +428,11 @@ pub async fn application_events(State(state): State<AppState>, Path(id): Path<St
     if id.is_empty() || id.contains('/') {
         return (StatusCode::NOT_FOUND, Json(json!({"error":"not found"}))).into_response();
     }
+    let Ok(app_id) = uuid::Uuid::parse_str(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({"error":"invalid application id"}))).into_response();
+    };
     let limit = clamp_limit(q.get("limit").cloned(), 50, 200);
-    match state.db.list_events(Some(&id), limit).await {
+    match state.db.list_events(Some(app_id), limit).await {
         Ok(rows) => {
             let items: Vec<Value> = rows.into_iter().map(|r| {
                 json!({
@@ -686,7 +692,10 @@ pub async fn delete_application(
     if id.is_empty() || id.contains('/') {
         return (StatusCode::NOT_FOUND, Json(json!({"error":"not found"}))).into_response();
     }
-    match state.db.soft_delete_application(&id).await {
+    let Ok(app_id) = uuid::Uuid::parse_str(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({"error":"invalid application id"}))).into_response();
+    };
+    match state.db.soft_delete_application(app_id).await {
         Ok(true) => {
             let _ = state.db.record_event(
                 &id,

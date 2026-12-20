@@ -226,23 +226,29 @@ impl Db {
     }
 
     pub async fn application_by_id(&self, app_id: &str) -> Result<Option<Row>, String> {
+        let Ok(app_uuid) = uuid::Uuid::parse_str(app_id) else {
+            return Ok(None);
+        };
         let client = self.registry().await?;
         let sql = format!(
             "SELECT app_id, environment, name, description, app_type, image, spec, config_hash, secret_refs, desired_state, config_version, created_at, updated_at, deleted_at \
              FROM {}.applications WHERE app_id = $1 AND deleted_at IS NULL",
             self.registry_schema
         );
-        client.query_opt(&sql, &[&app_id]).await.map_err(db_err)
+        client.query_opt(&sql, &[&app_uuid]).await.map_err(db_err)
     }
 
     pub async fn application_placements(&self, app_id: &str) -> Result<Vec<Row>, String> {
+        let Ok(app_uuid) = uuid::Uuid::parse_str(app_id) else {
+            return Ok(vec![]);
+        };
         let client = self.registry().await?;
         let sql = format!(
             "SELECT placement_id, app_id, replica_index, node_id, placement_mode, storage_owner_node_id, portable, actual_state, created_at, updated_at \
              FROM {}.application_placements WHERE app_id = $1 ORDER BY replica_index",
             self.registry_schema
         );
-        client.query(&sql, &[&app_id]).await.map_err(db_err)
+        client.query(&sql, &[&app_uuid]).await.map_err(db_err)
     }
 
     pub async fn create_application(
@@ -330,7 +336,7 @@ impl Db {
         Ok(Some(row))
     }
 
-    pub async fn soft_delete_application(&self, app_id: &str) -> Result<bool, String> {
+    pub async fn soft_delete_application(&self, app_id: uuid::Uuid) -> Result<bool, String> {
         let client = self.registry().await?;
         let sql = format!(
             "UPDATE {}.applications \
@@ -345,12 +351,12 @@ impl Db {
         Ok(n == 1)
     }
 
-    pub async fn deployment_operations(&self, app_id: Option<&str>, status: Option<&str>, limit: i64) -> Result<Vec<Row>, String> {
+    pub async fn deployment_operations(&self, app_id: Option<uuid::Uuid>, status: Option<&str>, limit: i64) -> Result<Vec<Row>, String> {
         let client = self.control().await?;
         let sql = format!(
             "SELECT operation_id, app_id, replica_index, node_id, operation_type, status, priority, idempotency_key, config_hash, payload, leader_generation, claimed_by, claim_expires_at, attempts, requested_by, last_error, result, created_at, updated_at, started_at, finished_at \
              FROM {}.deployment_operations \
-             WHERE ($1 IS NULL OR app_id = $1) AND ($2 IS NULL OR status = $2) \
+             WHERE ($1::uuid IS NULL OR app_id = $1::uuid) AND ($2::text IS NULL OR status = $2::text) \
              ORDER BY created_at DESC LIMIT $3",
             self.control_schema
         );
@@ -766,12 +772,12 @@ impl Db {
             .map_err(db_err)
     }
 
-    pub async fn list_events(&self, app_id: Option<&str>, limit: i64) -> Result<Vec<Row>, String> {
+    pub async fn list_events(&self, app_id: Option<uuid::Uuid>, limit: i64) -> Result<Vec<Row>, String> {
         let client = self.control().await?;
         let sql = format!(
             "SELECT event_id, app_id, replica_index, event, detail, actor, leader_generation, created_at \
              FROM {}.application_events \
-             WHERE ($1::text IS NULL OR app_id = $1) \
+             WHERE ($1::uuid IS NULL OR app_id = $1::uuid) \
              ORDER BY created_at DESC LIMIT $2",
             self.control_schema
         );
