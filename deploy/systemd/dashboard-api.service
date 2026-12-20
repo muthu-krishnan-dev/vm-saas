@@ -1,0 +1,25 @@
+[Unit]
+Description=Fleet Dashboard API (Rust, read-only)
+Documentation=file:///data/home/infra-management/docs/orchestration_plan.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=fleetmon
+WorkingDirectory=/data/home/fleetmon/dashboard
+Environment=DASHBOARD_STATIC_DIR=/data/home/fleetmon/dashboard/dashboard-next/out
+EnvironmentFile=/data/home/fleetmon/dashboard/secrets/dashboard.env
+ExecStart=/data/home/fleetmon/dashboard/dashboard-rs/target/release/fleet-dashboard
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+# Read-only API: no write methods, no mutation endpoints
+CapabilityBoundingSet=
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/data/home/fleetmon/dashboard/logs /data/home/fleetmon/dashboard/state
+
+[Install]
+WantedBy=multi-user.target

@@ -113,7 +113,7 @@
     login(username, password);
   });
 
-  fetch("/api/auth/status", { credentials: "include" })
+  fetch("/api/healthz", { credentials: "include" })
     .then(r => { if (r.ok) window.location.href = destination(); })
     .catch(() => { /* not authenticated, show login */ });
 })();

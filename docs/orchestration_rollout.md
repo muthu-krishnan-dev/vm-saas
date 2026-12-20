@@ -18,16 +18,13 @@ Per the Phase G safety policy, the following are **prohibited** during live roll
 Run all orchestration tests with fakes (no DB, no network):
 
 ```bash
-cd /data/home/infra-management
-python3 tests/test_orchestration_coordinator.py
-python3 tests/test_orchestration_reconciler.py
-python3 tests/test_orchestration_registry.py  # existing G1 tests
+cd /data/home/infra-management/dashboard-rs && cargo test
 ```
 
 Verify the full suite passes:
 
 ```bash
-bash tests/run_all.sh
+cd /data/home/infra-management && bash tests/run_all.sh
 ```
 
 ### Phase 2: Disposable localhost schema validation
@@ -55,14 +52,16 @@ Build and run the Rust dashboard locally against the disposable control/registry
 GET /api/v1/applications          -> list applications (redacted spec)
 GET /api/v1/applications/:id      -> single application + placements
 GET /api/v1/applications/:id/operations -> deployment operations
-GET /api/v1/applications/:id/observations -> latest observations
+GET /api/v1/applications/:id/observations -> latest observations (paginated: ?limit=&offset=)
+GET /api/v1/applications/:id/reconciliations -> reconciliation decisions
+GET /api/v1/applications/:id/events -> application events
 ```
 
 All endpoints require auth (session cookie or DASHBOARD_TOKEN) and are GET-only (read-only).
 
 ### Phase 4: Coordinator/reconciler dry-run (mocked executor)
 
-Run `OrchestrationCoordinator` and `OrchestrationReconciler` against the disposable schema with a mocked executor (no Ansible, no VMs). Verify:
+Run `Coordinator` and `Reconciler` against the disposable schema with a mocked executor (no Ansible, no VMs). Verify:
 - Claim-execute-recovery cycle works end-to-end
 - Fencing: a second coordinator with a different generation cannot finish an operation
 - Expired claim recovery returns PENDING operations to the queue
@@ -90,8 +89,8 @@ When explicitly requested:
 | File | Change |
 |------|--------|
 | `dashboard-rs/src/db.rs` | Added read methods (`applications`, `application_by_id`, `application_placements`, `deployment_operations`, `application_observations`, `latest_observations`) and write methods (`recover_expired_claims`, `claim_next`, `mark_running`, `finish_operation`, `record_reconciliation`, `create_operation_if_absent`, `link_reconciliation_operation`, `mark_reconciliation_resolved`, `insert_observation`, `record_event`, `list_reconciliations`, `list_events`, `get_application`, `list_placements`) |
-| `dashboard-rs/src/api.rs` | Added `applications`, `application_by_id`, `application_operations`, `application_observations_api` handlers + `redact_application_spec` |
-| `dashboard-rs/src/main.rs` | Added `mod orchestration;` + `/api/v1/applications*` routes (GET-only, auth middleware) |
+| `dashboard-rs/src/api.rs` | Added `applications`, `application_by_id`, `application_operations`, `application_observations_api` (paginated), `application_reconciliations`, `application_events` handlers + `redact_application_spec` |
+| `dashboard-rs/src/main.rs` | Added `mod orchestration;` + `/api/v1/applications*` routes including `/reconciliations` and `/events` (GET-only, auth middleware) |
 | `dashboard-rs/Cargo.toml` | Added `async-trait`, `tempfile` deps |
 | `tests/run_all.sh` | Orchestration tests now run via `cargo test` (Rust), not Python |
 

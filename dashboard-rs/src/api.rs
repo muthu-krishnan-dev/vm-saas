@@ -361,11 +361,13 @@ pub async fn application_operations(State(state): State<AppState>, Path(id): Pat
     }
 }
 
-pub async fn application_observations_api(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+pub async fn application_observations_api(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<HashMap<String,String>>) -> Response {
     if id.is_empty() || id.contains('/') {
         return (StatusCode::NOT_FOUND, Json(json!({"error":"not found"}))).into_response();
     }
-    match state.db.application_observations(&id).await {
+    let limit = clamp_limit(q.get("limit").cloned(), 50, 200);
+    let offset = parse_offset(q.get("offset").cloned());
+    match state.db.application_observations_paged(&id, limit, offset).await {
         Ok(rows) => {
             let items: Vec<Value> = rows.into_iter().map(|r| {
                 let resource_usage: Value = r.try_get::<_, Value>("resource_usage").unwrap_or_else(|_| json!({}));
@@ -387,6 +389,58 @@ pub async fn application_observations_api(State(state): State<AppState>, Path(id
                 })
             }).collect();
             Json(json!({"generated_at": iso(Some(now())), "observations": items, "count": items.len()})).into_response()
+        }
+        Err(_) => db_unavailable(),
+    }
+}
+
+pub async fn application_reconciliations(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<HashMap<String,String>>) -> Response {
+    if id.is_empty() || id.contains('/') {
+        return (StatusCode::NOT_FOUND, Json(json!({"error":"not found"}))).into_response();
+    }
+    let limit = clamp_limit(q.get("limit").cloned(), 50, 200);
+    match state.db.list_reconciliations(Some(&id), false, limit).await {
+        Ok(rows) => {
+            let items: Vec<Value> = rows.into_iter().map(|r| {
+                json!({
+                    "decisionId": r.try_get::<_, i64>("decision_id").ok(),
+                    "appId": r.try_get::<_, uuid::Uuid>("app_id").ok().map(|v| v.to_string()).unwrap_or_default(),
+                    "replicaIndex": r.try_get::<_, i32>("replica_index").unwrap_or(0),
+                    "differenceClass": r.try_get::<_, String>("difference_class").unwrap_or_default(),
+                    "severity": r.try_get::<_, String>("severity").unwrap_or_default(),
+                    "decision": r.try_get::<_, String>("decision").unwrap_or_default(),
+                    "dedupeKey": r.try_get::<_, String>("dedupe_key").unwrap_or_default(),
+                    "operationId": r.try_get::<_, Option<uuid::Uuid>>("operation_id").ok().flatten().map(|v| v.to_string()),
+                    "resolvedAt": iso(r.try_get::<_, Option<DateTime<Utc>>>("resolved_at").ok().flatten()),
+                    "createdAt": iso(r.try_get::<_, DateTime<Utc>>("created_at").ok()),
+                })
+            }).collect();
+            Json(json!({"generated_at": iso(Some(now())), "reconciliations": items, "count": items.len()})).into_response()
+        }
+        Err(_) => db_unavailable(),
+    }
+}
+
+pub async fn application_events(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<HashMap<String,String>>) -> Response {
+    if id.is_empty() || id.contains('/') {
+        return (StatusCode::NOT_FOUND, Json(json!({"error":"not found"}))).into_response();
+    }
+    let limit = clamp_limit(q.get("limit").cloned(), 50, 200);
+    match state.db.list_events(Some(&id), limit).await {
+        Ok(rows) => {
+            let items: Vec<Value> = rows.into_iter().map(|r| {
+                json!({
+                    "eventId": r.try_get::<_, i64>("event_id").ok(),
+                    "appId": r.try_get::<_, uuid::Uuid>("app_id").ok().map(|v| v.to_string()).unwrap_or_default(),
+                    "replicaIndex": r.try_get::<_, Option<i32>>("replica_index").ok().flatten(),
+                    "event": r.try_get::<_, String>("event").unwrap_or_default(),
+                    "detail": r.try_get::<_, Value>("detail").unwrap_or_else(|_| json!({})),
+                    "actor": r.try_get::<_, Option<String>>("actor").ok().flatten(),
+                    "leaderGeneration": r.try_get::<_, Option<i64>>("leader_generation").ok().flatten(),
+                    "createdAt": iso(r.try_get::<_, DateTime<Utc>>("created_at").ok()),
+                })
+            }).collect();
+            Json(json!({"generated_at": iso(Some(now())), "events": items, "count": items.len()})).into_response()
         }
         Err(_) => db_unavailable(),
     }

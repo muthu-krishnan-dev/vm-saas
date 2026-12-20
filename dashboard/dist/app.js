@@ -20,7 +20,7 @@ const relTime = (iso) => {
 const chip = (text, cls) => `<span class="chip ${esc(cls || text)}">${esc(text)}</span>`;
 const meter = (pct, cls = "") => pct == null ? '<span class="muted">--</span>'
   : `<div class="meter ${esc(cls)}"><i style="width:${Math.min(100, Math.max(0, pct))}%"></i></div>${pct}%`;
-
+ 
 // ── Theme System ───────────────────────────────────────────────────────
 const Theme = {
   init() {
@@ -110,6 +110,10 @@ const API = {
   monitoring: (limit = 50, nodeId = null) => this.request(`/api/monitoring?limit=${limit}${nodeId ? `&node_id=${encodeURIComponent(nodeId)}` : ""}`),
   nodeObs: (nodeId, limit = 50) => this.request(`/api/nodes/${encodeURIComponent(nodeId)}/observations?limit=${limit}`),
   recovery: (limit = 50) => this.request(`/api/recovery?limit=${limit}`),
+  applications: (limit = 50, offset = 0) => this.request(`/api/v1/applications?limit=${limit}&offset=${offset}`),
+  application: (id) => this.request(`/api/v1/applications/${encodeURIComponent(id)}`),
+  applicationOperations: (id, limit = 50) => this.request(`/api/v1/applications/${encodeURIComponent(id)}/operations?limit=${limit}`),
+  applicationObservations: (id, limit = 50) => this.request(`/api/v1/applications/${encodeURIComponent(id)}/observations?limit=${limit}`),
   healthz: () => this.request("/api/healthz")
 };
 
@@ -247,6 +251,7 @@ const Render = {
     ];
     $("#rotation-state").innerHTML = kv.map(([k, v]) =>
       `<div class="kv"><div class="kicker">${esc(k)}</div><div class="v">${esc(v ?? "--")}</div></div>`).join("");
+
   },
   fleet(data) {
     const nodes = data.nodes || [];
@@ -351,6 +356,103 @@ const Render = {
       <td>${esc(j.node_id)}</td><td>${chip(j.status)}</td><td>${esc(j.attempts)}</td>
       <td>${esc(j.reason)}</td><td>${esc(j.last_error || "")}</td><td>${fmtTime(j.created_at)}</td></tr>`).join("");
   },
+  applications(data) {
+    const apps = data.applications || [];
+    const desired = { RUNNING: 0, STOPPED: 0, REMOVED: 0 };
+    apps.forEach(a => { const d = (a.desiredState || "RUNNING").toUpperCase(); desired[d] = (desired[d] || 0) + 1; });
+    const total = apps.length;
+    $("#apps-counts").innerHTML = [
+      ["Total", total, ""],
+      ["Running", desired.RUNNING || 0, "ok"],
+      ["Stopped", desired.STOPPED || 0, ""],
+      ["Removed", desired.REMOVED || 0, ""]
+    ].map(([label, value, cls]) =>
+      `<div class="stat-card ${cls}"><div class="value">${esc(value)}</div><div class="label">${esc(label)}</div></div>`).join("");
+
+    $("#apps-empty").hidden = total > 0;
+    $("#apps-badge").textContent = total;
+    $("#apps-badge").hidden = total === 0;
+    $("#apps-body").innerHTML = apps.map(a => {
+      const desiredState = (a.desiredState || "RUNNING").toUpperCase();
+      const cls = desiredState === "RUNNING" ? "success" : desiredState === "STOPPED" ? "sleeping" : "disabled";
+      return `<tr class="apps-row" data-app="${esc(a.appId)}">
+        <td><strong>${esc(a.name)}</strong><div class="muted">${esc(a.appId)}</div></td>
+        <td>${esc(a.environment || "default")}</td>
+        <td><span class="mono truncate" title="${esc(a.image)}">${esc(a.image)}</span></td>
+        <td>${chip(desiredState, cls)}</td>
+        <td>${esc(a.configVersion ?? 0)}</td>
+        <td>${a.updatedAt ? `${fmtTime(a.updatedAt)}<div class="muted">${relTime(a.updatedAt)}</div>` : '<span class="muted">never</span>'}</td>
+      </tr>`;
+    }).join("");
+
+    $$("#apps-body tr.apps-row").forEach(tr => {
+      tr.addEventListener("click", () => this.openApplication(tr.dataset.app));
+    });
+  },
+  async applicationDetail(app, placements, operations, observations) {
+    $("#app-detail").hidden = false;
+    $("#apps-empty").hidden = true;
+    $("#app-detail-title").textContent = app.name || app.appId;
+    $("#app-detail-name").textContent = app.name || app.appId;
+    const desired = (app.desiredState || "RUNNING").toUpperCase();
+    const stateCls = desired === "RUNNING" ? "success" : desired === "STOPPED" ? "sleeping" : "disabled";
+    $("#app-detail-meta").textContent = `${app.environment || "default"} · ${app.appType || "SERVICE"} · image ${app.image || "--"}`;
+    $("#app-detail-state").innerHTML = chip(desired, stateCls) + ` <span class="muted">config v${esc(app.configVersion ?? 0)}</span>`;
+
+    $("#app-detail-spec").textContent = JSON.stringify(app.spec || {}, null, 2);
+
+    const pl = placements || [];
+    $("#app-placements-empty").hidden = pl.length > 0;
+    $("#app-placements-body").innerHTML = pl.map(p => `<tr>
+      <td>${esc(p.replicaIndex)}</td><td>${esc(p.nodeId)}</td><td>${esc(p.placementMode || "--")}</td>
+      <td>${chip(p.actualState || "UNKNOWN")}</td>
+      <td>${p.updatedAt ? fmtTime(p.updatedAt) : '<span class="muted">--</span>'}</td>
+    </tr>`).join("");
+
+    const ops = operations || [];
+    $("#app-ops-empty").hidden = ops.length > 0;
+    $("#app-ops-body").innerHTML = ops.map(o => `<tr>
+      <td><span class="mono">${esc(o.operationId || "")}</span></td>
+      <td>${esc(o.replicaIndex ?? 0)}</td>
+      <td>${esc(o.nodeId || "--")}</td>
+      <td>${esc(o.operationType || "--")}</td>
+      <td>${chip(o.status)}</td>
+      <td>${esc(o.attempts ?? 0)}</td>
+      <td>${o.lastError ? `<div class="muted">${esc(o.lastError)}</div>` : '<span class="muted">--</span>'}</td>
+      <td>${o.createdAt ? fmtTime(o.createdAt) : '<span class="muted">--</span>'}</td>
+    </tr>`).join("");
+
+    const obs = observations || [];
+    $("#app-obs-empty").hidden = obs.length > 0;
+    $("#app-obs-body").innerHTML = obs.map(o => `<tr>
+      <td>${o.observedAt ? fmtTime(o.observedAt) : '<span class="muted">--</span>'}</td>
+      <td>${esc(o.replicaIndex ?? 0)}</td>
+      <td>${esc(o.nodeId)}</td>
+      <td>${chip(o.actualState || "UNKNOWN")}</td>
+      <td>${esc(o.healthState || "UNKNOWN")}</td>
+      <td><span class="mono truncate" title="${esc(o.configHash || "")}">${esc(o.configHash || "--")}</span></td>
+      <td>${esc(o.source || "--")}</td>
+    </tr>`).join("");
+
+    $("#app-detail").scrollIntoView({ behavior: "smooth", block: "start" });
+  },
+  async openApplication(id) {
+    try {
+      const [app, ops, obs] = await Promise.all([
+        API.application(id),
+        API.applicationOperations(id, 100),
+        API.applicationObservations(id, 100),
+      ]);
+      await Render.applicationDetail(
+        app,
+        (app.placements || []),
+        (ops.operations || []),
+        (obs.observations || []),
+      );
+    } catch (err) {
+      Toast.show(err.message || "Failed to load application", "error");
+    }
+  },
   footer(data) {
     $("#footer-generated").textContent = `updated ${fmtTime(data.generated_at)}`;
   },
@@ -406,12 +508,21 @@ const UI = {
     $$(".content-section").forEach(s => s.hidden = true);
     const el = $(`section-${id}`);
     if (el) { el.hidden = false; State.activeSection = id; }
+    // Reset detail panel when leaving the applications section.
+    if (id !== "applications") this.closeApplication();
+    // Fetch data for this section if not already loaded
+    this.refresh(id);
+  },
+  closeApplication() {
+    $("#app-detail").hidden = true;
   },
   bindActions() {
     $("#overview-refresh")?.addEventListener("click", () => this.refresh("overview"));
     $("#fleet-refresh")?.addEventListener("click", () => this.refresh("fleet"));
     $("#leadership-refresh")?.addEventListener("click", () => this.refresh("leadership"));
     $("#monitoring-refresh")?.addEventListener("click", () => this.refresh("monitoring"));
+    $("#apps-refresh")?.addEventListener("click", () => this.refresh("applications"));
+    $("#app-back")?.addEventListener("click", () => this.closeApplication());
     $("#retry-btn")?.addEventListener("click", () => this.refresh());
     $$(".view-btn").forEach(btn => btn.addEventListener("click", () => {
       $$(".view-btn").forEach(b => { b.classList.remove("active"); b.setAttribute("aria-pressed", "false"); });
@@ -485,6 +596,12 @@ const UI = {
         State.data.recovery = data;
         Render.recovery(data);
       }
+      if (!scope || scope === "applications") {
+        const data = await API.applications();
+        State.data.applications = data;
+        Render.applications(data);
+        if ($("#app-detail").hidden) this.closeApplication();
+      }
       this.updateConnectionStatus(true);
     } catch (err) {
       this.updateConnectionStatus(false);
@@ -503,9 +620,11 @@ const UI = {
 };
 
 // ── Boot ───────────────────────────────────────────────────────────────
-document.addEventListener("DOMContentLoaded", () => {
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", () => UI.init().catch(err => console.error("dashboard init failed", err)));
+} else {
   UI.init().catch(err => console.error("dashboard init failed", err));
-});
+}
 
 // ── Keyboard shortcuts ─────────────────────────────────────────────────
 document.addEventListener("keydown", (e) => {

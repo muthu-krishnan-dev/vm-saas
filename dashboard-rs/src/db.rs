@@ -48,7 +48,7 @@ impl Db {
     }
     async fn registry(&self) -> Result<Client, String> { Self::connect_one(&self.registry_dsn, "registry").await }
     async fn monitoring(&self) -> Result<Client, String> { Self::connect_one(&self.monitoring_dsn, "monitoring").await }
-    async fn control(&self) -> Result<Client, String> { Self::connect_one(&self.control_dsn, "control").await }
+    pub async fn control(&self) -> Result<Client, String> { Self::connect_one(&self.control_dsn, "control").await }
 
     pub async fn nodes(&self) -> Result<Vec<NodeRow>, String> {
         let client = self.registry().await?;
@@ -265,6 +265,18 @@ impl Db {
             self.control_schema
         );
         client.query(&sql, &[&app_id]).await.map_err(db_err)
+    }
+
+    pub async fn application_observations_paged(
+        &self, app_id: &str, limit: i64, offset: i64,
+    ) -> Result<Vec<Row>, String> {
+        let client = self.control().await?;
+        let sql = format!(
+            "SELECT observation_id, app_id, replica_index, node_id, actual_state, health_state, config_hash, image_digest, resource_usage, detail, observed_at, last_success_at, source \
+             FROM {}.application_observations WHERE app_id = $1 ORDER BY observed_at DESC, observation_id DESC LIMIT $2 OFFSET $3",
+            self.control_schema
+        );
+        client.query(&sql, &[&app_id, &limit, &offset]).await.map_err(db_err)
     }
 
     pub async fn latest_observations(&self, app_id: Option<&str>) -> Result<Vec<Row>, String> {

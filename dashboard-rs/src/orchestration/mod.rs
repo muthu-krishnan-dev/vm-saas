@@ -13,3 +13,4 @@
 pub mod models;
 pub mod coordinator;
 pub mod reconciler;
+pub mod leadership;
