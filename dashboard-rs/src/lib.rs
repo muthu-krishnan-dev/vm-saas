@@ -77,10 +77,14 @@ pub async fn run_dashboard_server() {
         .route_layer(middleware::from_fn_with_state(state.clone(), auth::require_auth))
         .route_layer(middleware::from_fn(reject_writes));
 
+    let public_api = Router::new()
+        .route("/api/webhooks/github", post(api::github_webhook));
+
     let static_dir = PathBuf::from(&cfg.static_dir);
     let index = static_dir.join("index.html");
     let app = Router::new()
         .merge(api)
+        .merge(public_api)
         .fallback_service(ServeDir::new(&static_dir).fallback(ServeFile::new(index)))
         .layer(SetResponseHeaderLayer::if_not_present(
             axum::http::header::CACHE_CONTROL,

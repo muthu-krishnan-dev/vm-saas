@@ -1321,3 +1321,41 @@ pub async fn list_deployment_requests(State(state): State<AppState>, Query(q): Q
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
     }
 }
+
+pub async fn github_webhook(State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let delivery = headers.get("x-github-delivery").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let event_type = headers.get("x-github-event").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let sig = headers.get("x-hub-signature-256").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let payload: Value = match serde_json::from_slice(&body) { Ok(v) => v, Err(_) => return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid json"}))).into_response() };
+    let repo_url = payload.get("repository").and_then(|v| v.get("clone_url").and_then(|u| u.as_str()).or_else(|| v.get("html_url").and_then(|u| u.as_str()))).unwrap_or("").to_string();
+    let ref_name = payload.get("ref").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let commit_sha = payload.get("after").and_then(|v| v.as_str()).or_else(|| payload.get("head_commit").and_then(|v| v.get("id").and_then(|x| x.as_str()))).map(|s| s.to_string());
+    // Resolve app by git source repo_url from registry, when configured.
+    let mut app_id: Option<String> = None;
+    if !repo_url.is_empty() {
+        match state.db.app_id_for_repo(&repo_url).await { Ok(Some(id)) => app_id = Some(id), _ => {} }
+    }
+    let secret = app_id.as_ref().and_then(|id| std::env::var(format!("GITHUB_WEBHOOK_SECRET_{}", id.replace('-', "_").to_uppercase())).ok()).or_else(|| std::env::var("GITHUB_WEBHOOK_SECRET").ok()).unwrap_or_default();
+    let mut valid = false;
+    if !secret.is_empty() && sig.starts_with("sha256=") {
+        if let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret.as_bytes()) {
+            mac.update(&body);
+            let expected = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+            valid = bool::from(subtle::ConstantTimeEq::ct_eq(expected.as_bytes(), sig.as_bytes()));
+        }
+    }
+    let accepted = valid && !delivery.is_empty() && event_type == "push" && app_id.is_some();
+    let status = if !valid { "REJECTED" } else if accepted { "ACCEPTED" } else { "RECEIVED" };
+    let (_, created) = match state.db.record_webhook_delivery("github", &delivery, app_id.as_deref(), &event_type, ref_name.as_deref(), commit_sha.as_deref(), valid, accepted, status, &payload, if valid { None } else { Some("invalid or missing signature") }, if repo_url.is_empty() { None } else { Some(&repo_url) }).await {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    };
+    if accepted && created {
+        let aid = app_id.unwrap_or_default();
+        let idem = format!("github:{}:{}:{}", aid, ref_name.clone().unwrap_or_default(), commit_sha.clone().unwrap_or_default());
+        let _ = state.db.create_deployment_request(&aid, "default", "github_push", ref_name.as_deref(), commit_sha.as_deref(), Some("github-webhook"), &idem, &payload).await;
+    }
+    (if valid { StatusCode::OK } else { StatusCode::UNAUTHORIZED }, Json(json!({"ok": valid, "accepted": accepted, "duplicate": !created}))).into_response()
+}
