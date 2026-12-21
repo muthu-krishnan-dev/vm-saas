@@ -128,9 +128,13 @@ def process_once(control_conn, registry_conn, worker_id: str, generation: int) -
                 out["failed"] += 1
                 continue
             if not image_ref:
-                image_ref = app.get("image")
+                # Manual redeploys may intentionally reuse the currently configured image.
+                if str(req.get("source_type") or "") == "manual":
+                    image_ref = app.get("image")
             if not image_ref:
-                platform.update_deployment_request_status(rid, "FAILED", expected_status="CLAIMED", leader_generation=generation, error="no image reference resolved")
+                platform.update_deployment_request_status(
+                    rid, "FAILED", expected_status="CLAIMED", leader_generation=generation,
+                    error="no image reference resolved (provide imageRef; git build pipeline not configured)")
                 out["failed"] += 1
                 continue
             if app.get("image") != image_ref:
