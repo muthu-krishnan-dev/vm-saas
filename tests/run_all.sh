@@ -17,9 +17,15 @@ python3 tests/test_activity_keeper.py
 python3 tests/test_rotation.py
 python3 tests/test_rotation_driver.py
 python3 tests/test_dashboard.py
+python3 tests/test_app_platform.py
+python3 tests/test_app_platform_webhook.py
+python3 tests/test_app_ingress.py
+python3 tests/test_app_dns_reconcile.py
+python3 tests/test_app_platform_service.py
 (cd dashboard-rs && cargo test 2>&1)
 if [ "${INFRA_REGISTRY_INTEGRATION_TEST:-}" = "1" ]; then
   python3 tests/test_infra_registry_integration.py
+  python3 tests/test_app_platform_db_integration.py
 else
   echo "SKIP integration: set INFRA_REGISTRY_INTEGRATION_TEST=1 (requires disposable DB/schema)"
 fi
