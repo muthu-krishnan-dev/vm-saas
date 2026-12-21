@@ -2,7 +2,6 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { useDashboard, useDashboardData } from '@/components/DashboardShell';
-import { useRouter } from 'next/navigation';
 import { apiFetch } from '@/lib/api';
 import { formatTime, relativeTime, healthClass } from '@/lib/format';
 
@@ -30,7 +29,6 @@ interface ApplicationsData {
 export default function Applications() {
   const { data, error, loading, reload } = useDashboardData<ApplicationsData>('/api/v1/applications');
   const { settings } = useDashboard();
-  const router = useRouter();
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [sortBy, setSortBy] = useState<'name' | 'status' | 'image' | 'updated'>('name');
@@ -106,9 +104,9 @@ export default function Applications() {
         <div className="card empty-state">
           {query || statusFilter !== 'all' ? 'No applications match this filter' : 'No applications deployed yet'}
           <div style={{ marginTop: 16 }}>
-            <button className="btn btn-primary btn-sm" onClick={() => { router.push('/applications/new/'); }}>
+            <a href="/applications/new/" className="btn btn-primary btn-sm">
               Create your first application
-            </button>
+            </a>
           </div>
         </div>
       ) : (
@@ -153,12 +151,12 @@ export default function Applications() {
                   </td>
                   <td>
                     <div className="segmented" style={{ gap: 4 }}>
-                      <button className="btn btn-ghost btn-sm" onClick={() => { router.push(`/applications/${app.appId}/`); }}>
+                      <a href={`/applications/${app.appId}/`} className="btn btn-ghost btn-sm">
                         Details
-                      </button>
-                      <button className="btn btn-ghost btn-sm" onClick={() => { router.push(`/applications/${app.appId}/`); }}>
+                      </a>
+                      <a href={`/applications/${app.appId}/`} className="btn btn-ghost btn-sm">
                         Preview
-                      </button>
+                      </a>
                     </div>
                   </td>
                 </tr>
