@@ -90,6 +90,16 @@ export interface AuditEvent {
   createdAt?: string;
 }
 
+export interface SecretRef {
+  secretId: string;
+  appId: string;
+  name: string;
+  provider: string;
+  ref: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 export interface PlatformData {
   domains: DomainRecord[];
   requests: DeploymentRequest[];
@@ -97,17 +107,19 @@ export interface PlatformData {
   sources: GitSource[];
   deliveries: WebhookDelivery[];
   audit: AuditEvent[];
+  secrets: SecretRef[];
 }
 
 export async function fetchPlatformData(appId: string): Promise<PlatformData> {
   const encoded = encodeURIComponent(appId);
-  const [domains, requests, routes, sources, deliveries, audit] = await Promise.all([
+  const [domains, requests, routes, sources, deliveries, audit, secrets] = await Promise.all([
     apiFetch<{ domains: DomainRecord[] }>(`/api/v1/domains?appId=${encoded}&limit=200`),
     apiFetch<{ requests: DeploymentRequest[] }>(`/api/v1/deployment-requests?appId=${encoded}&limit=200`),
     apiFetch<{ routes: IngressRoute[] }>(`/api/v1/ingress/routes?appId=${encoded}`),
     apiFetch<{ sources: GitSource[] }>(`/api/v1/applications/${encoded}/git-sources`),
     apiFetch<{ deliveries: WebhookDelivery[] }>(`/api/v1/webhook-deliveries?limit=200`),
     apiFetch<{ events: AuditEvent[] }>(`/api/v1/platform/audit?appId=${encoded}&limit=200`),
+    apiFetch<{ secrets: SecretRef[] }>(`/api/v1/applications/${encoded}/secret-refs`),
   ]);
   return {
     domains: domains.domains || [],
@@ -116,6 +128,7 @@ export async function fetchPlatformData(appId: string): Promise<PlatformData> {
     sources: sources.sources || [],
     deliveries: (deliveries.deliveries || []).filter(item => !item.appId || item.appId === appId),
     audit: audit.events || [],
+    secrets: secrets.secrets || [],
   };
 }
 
@@ -141,4 +154,17 @@ export async function saveGitSource(appId: string, input: { provider: string; re
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...input, config: {} }),
   });
+}
+
+
+export async function saveSecretRef(appId: string, input: { name: string; provider: string; ref: string }): Promise<void> {
+  await apiFetch(`/api/v1/applications/${encodeURIComponent(appId)}/secret-refs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+}
+
+export async function deleteSecretRef(appId: string, name: string): Promise<void> {
+  await apiFetch(`/api/v1/applications/${encodeURIComponent(appId)}/secret-refs/${encodeURIComponent(name)}`, { method: 'DELETE' });
 }
