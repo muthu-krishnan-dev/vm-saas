@@ -183,11 +183,23 @@ pub async fn run_dashboard_server() {
                     };
                     (
                         axum::http::StatusCode::OK,
-                        [(axum::http::header::CONTENT_TYPE, mime)],
+                        [
+                            (axum::http::header::CONTENT_TYPE, mime),
+                    (
+                        axum::http::header::CACHE_CONTROL,
+                        "public, max-age=31536000, immutable",
+                    ),
+                        ],
                         axum::body::Body::from(std::fs::read(&file).unwrap_or_default()),
                     ).into_response()
                 } else {
-                    (axum::http::StatusCode::NOT_FOUND, "Not Found").into_response()
+                    (
+                        axum::http::StatusCode::NOT_FOUND,
+                        [
+                            (axum::http::header::CACHE_CONTROL, "no-store"),
+                        ],
+                        "Not Found",
+                    ).into_response()
                 }
             }
         }))
