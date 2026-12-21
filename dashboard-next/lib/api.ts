@@ -19,6 +19,8 @@ export function redirectToLogin(): void {
   if (window.location.pathname === '/login/' || window.location.pathname === '/login') return;
   const next = `${window.location.pathname}${window.location.search}`;
   sessionStorage.removeItem('dashUser');
+  sessionStorage.removeItem('dashToken');
+  sessionStorage.removeItem('dashRole');
   window.location.assign(`/login/?next=${encodeURIComponent(next)}`);
 }
 

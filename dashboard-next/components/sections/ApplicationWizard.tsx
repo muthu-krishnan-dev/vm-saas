@@ -2,6 +2,7 @@
 
 import { useState } from 'react';
 import { useDashboard } from '@/components/DashboardShell';
+import { useRouter } from 'next/navigation';
 import { apiFetch, redirectToLogin } from '@/lib/api';
 import { formatTime } from '@/lib/format';
 
@@ -57,6 +58,7 @@ const defaultForm: FormData = {
 
 export default function ApplicationWizard() {
   const { showToast } = useDashboard();
+  const router = useRouter();
   const [step, setStep] = useState<Step>(1);
   const [form, setForm] = useState<FormData>(defaultForm);
   const [submitting, setSubmitting] = useState(false);
@@ -104,7 +106,7 @@ export default function ApplicationWizard() {
         }),
       });
       showToast(`Application "${form.name}" created`, 'success');
-      window.location.href = '/applications/';
+      router.push('/applications/');
     } catch (err: any) {
       setSubmitting(false);
       setError(err instanceof Error ? err.message : 'Failed to create application');

@@ -21,8 +21,7 @@ interface EventsData {
 }
 
 export default function Events() {
-  const { refresh } = useDashboard();
-  const { data, error, loading } = useDashboardData<EventsData>('/api/v1/events');
+  const { data, error, loading, reload } = useDashboardData<EventsData>('/api/v1/events');
   const [query, setQuery] = useState('');
 
   const events = useMemo(() => {
@@ -46,7 +45,7 @@ export default function Events() {
         <div className="section-actions">
           <span className="badge">{events.length}</span>
           <input className="search-input" type="search" value={query} placeholder="Search events" onChange={e => setQuery(e.target.value)} />
-          <button className="btn btn-ghost btn-sm" onClick={refresh}>Refresh</button>
+          <button className="btn btn-ghost btn-sm" onClick={reload}>Refresh</button>
         </div>
       </div>
 

@@ -27,8 +27,8 @@ interface ApplicationsData {
 }
 
 export default function Applications() {
-  const { data, error, loading } = useDashboardData<ApplicationsData>('/api/v1/applications');
-  const { refresh, settings } = useDashboard();
+  const { data, error, loading, reload } = useDashboardData<ApplicationsData>('/api/v1/applications');
+  const { settings } = useDashboard();
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [sortBy, setSortBy] = useState<'name' | 'status' | 'image' | 'updated'>('name');
@@ -66,7 +66,7 @@ export default function Applications() {
   }, [data?.applications]);
 
   if (loading) return <div className="loading"><div className="spinner" />Loading applications…</div>;
-  if (error || !data) return <div className="error-panel"><span>{error || 'Failed to load applications'}</span><button className="btn btn-sm" onClick={refresh}>Retry</button></div>;
+  if (error || !data) return <div className="error-panel"><span>{error || 'Failed to load applications'}</span>          <button className="btn btn-sm" onClick={reload}>Retry</button></div>;
 
   return (
     <section className="content-section">
@@ -96,7 +96,7 @@ export default function Applications() {
             <option value="STOPPED">Stopped</option>
             <option value="REMOVED">Removed</option>
           </select>
-          <button className="btn btn-ghost btn-sm" onClick={refresh}>Refresh</button>
+          <button className="btn btn-ghost btn-sm" onClick={reload}>Refresh</button>
         </div>
       </div>
 

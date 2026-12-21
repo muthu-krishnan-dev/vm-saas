@@ -29,11 +29,10 @@ interface RecoveryData {
 const statuses = ['PENDING', 'CLAIMED', 'RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELLED'];
 
 export default function Recovery() {
-  const { data, error, loading } = useDashboardData<RecoveryData>('/api/recovery');
-  const { refresh } = useDashboard();
+  const { data, error, loading, reload } = useDashboardData<RecoveryData>('/api/recovery');
 
   if (loading) return <div className="loading"><div className="spinner" />Loading recovery queue…</div>;
-  if (error || !data) return <div className="error-panel"><span>{error || 'Failed to load recovery queue'}</span><button className="btn btn-sm" onClick={refresh}>Retry</button></div>;
+  if (error || !data) return <div className="error-panel"><span>{error || 'Failed to load recovery queue'}</span><button className="btn btn-sm" onClick={reload}>Retry</button></div>;
 
   const active = statuses.slice(0, 3).reduce((total, status) => total + (data.counts?.[status] || 0), 0);
 
@@ -44,7 +43,7 @@ export default function Recovery() {
         <div className="section-actions">
           <span className="badge">{active} active</span>
           <span className="chip verified">read-only</span>
-          <button className="btn btn-ghost btn-sm" onClick={refresh}>Refresh</button>
+          <button className="btn btn-ghost btn-sm" onClick={reload}>Refresh</button>
         </div>
       </div>
 

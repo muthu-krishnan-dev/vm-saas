@@ -49,11 +49,10 @@ interface LeadershipData {
 }
 
 export default function Leadership() {
-  const { data, error, loading } = useDashboardData<LeadershipData>('/api/leadership');
-  const { refresh } = useDashboard();
+  const { data, error, loading, reload } = useDashboardData<LeadershipData>('/api/leadership');
 
   if (loading) return <div className="loading"><div className="spinner" />Loading leadership…</div>;
-  if (error || !data) return <div className="error-panel"><span>{error || 'Failed to load leadership'}</span><button className="btn btn-sm" onClick={refresh}>Retry</button></div>;
+  if (error || !data) return <div className="error-panel"><span>{error || 'Failed to load leadership'}</span><button className="btn btn-sm" onClick={reload}>Retry</button></div>;
 
   const timeline = data.timeline || [];
   const history = data.history || [];
@@ -64,7 +63,7 @@ export default function Leadership() {
         <h2>Leadership</h2>
         <div className="section-actions">
           <span className="muted">Updated {formatTime(data.generated_at)}</span>
-          <button className="btn btn-ghost btn-sm" onClick={refresh}>Refresh</button>
+          <button className="btn btn-ghost btn-sm" onClick={reload}>Refresh</button>
         </div>
       </div>
 

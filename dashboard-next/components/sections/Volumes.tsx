@@ -20,8 +20,7 @@ interface AppsData {
 }
 
 export default function Volumes() {
-  const { refresh } = useDashboard();
-  const { data, error, loading } = useDashboardData<AppsData>('/api/v1/applications');
+  const { data, error, loading, reload } = useDashboardData<AppsData>('/api/v1/applications');
   const [query, setQuery] = useState('');
 
   const volumes = useMemo(() => {
@@ -54,7 +53,7 @@ export default function Volumes() {
         <div className="section-actions">
           <span className="badge">{volumes.length}</span>
           <input className="search-input" type="search" value={query} placeholder="Search volumes" onChange={e => setQuery(e.target.value)} />
-          <button className="btn btn-ghost btn-sm" onClick={refresh}>Refresh</button>
+          <button className="btn btn-ghost btn-sm" onClick={reload}>Refresh</button>
         </div>
       </div>
 

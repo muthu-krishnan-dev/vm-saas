@@ -63,6 +63,7 @@ interface AppDetail {
   spec: any;
   desiredState: string;
   configVersion: number;
+  placements?: Placement[];
   createdAt?: string;
   updatedAt?: string;
 }
@@ -74,13 +75,13 @@ function getAppIdFromPath(): string {
 }
 
 export default function ApplicationDetail() {
-  const { refresh, showToast } = useDashboard();
+  const { showToast, refreshKey } = useDashboard();
   const appId = getAppIdFromPath();
 
-  const { data: appData, error: appError, loading: appLoading } = useDashboardData<AppDetail>(appId ? `/api/v1/applications/${encodeURIComponent(appId)}` : '');
-  const { data: opsData, loading: opsLoading } = useDashboardData<{ operations: Operation[]; count: number }>(appId ? `/api/v1/applications/${encodeURIComponent(appId)}/operations` : '');
-  const { data: obsData, loading: obsLoading } = useDashboardData<{ observations: Observation[]; count: number }>(appId ? `/api/v1/applications/${encodeURIComponent(appId)}/observations` : '');
-  const { data: eventsData, loading: eventsLoading } = useDashboardData<{ events: Event[]; count: number }>(appId ? `/api/v1/applications/${encodeURIComponent(appId)}/events` : '');
+  const { data: appData, error: appError, loading: appLoading, reload: reloadApp } = useDashboardData<AppDetail>(appId ? `/api/v1/applications/${encodeURIComponent(appId)}` : '', refreshKey);
+  const { data: opsData, loading: opsLoading, reload: reloadOps } = useDashboardData<{ operations: Operation[]; count: number }>(appId ? `/api/v1/applications/${encodeURIComponent(appId)}/operations` : '', refreshKey);
+  const { data: obsData, loading: obsLoading, reload: reloadObs } = useDashboardData<{ observations: Observation[]; count: number }>(appId ? `/api/v1/applications/${encodeURIComponent(appId)}/observations` : '', refreshKey);
+  const { data: eventsData, loading: eventsLoading, reload: reloadEvents } = useDashboardData<{ events: Event[]; count: number }>(appId ? `/api/v1/applications/${encodeURIComponent(appId)}/events` : '', refreshKey);
 
   const [tab, setTab] = useState<'overview' | 'containers' | 'logs' | 'deployments' | 'resources' | 'configuration' | 'events'>('overview');
   const [submitting, setSubmitting] = useState(false);
@@ -91,21 +92,15 @@ export default function ApplicationDetail() {
   const [selectedReplica, setSelectedReplica] = useState<number>(0);
 
   const app = appData;
-  const placements: Placement[] = useMemo(() => {
-    if (!app?.appId) return [];
-    return [];
-  }, [app]);
-
-  // Fetch placements separately since they're embedded in application_by_id response
   const [placementsData, setPlacementsData] = useState<Placement[]>([]);
 
   useEffect(() => {
     if (!appId) return;
     apiFetch<{ placements: Placement[] }>(`/api/v1/applications/${encodeURIComponent(appId)}`)
       .then((res: any) => {
-        // The by-id endpoint returns placements inline; fetch separately if needed
+        setPlacementsData(res?.placements || []);
       })
-      .catch(() => {});
+      .catch(() => setPlacementsData([]));
   }, [appId]);
 
   useEffect(() => {
@@ -143,7 +138,10 @@ export default function ApplicationDetail() {
         });
       }
       showToast(`Application ${action}ed`, 'success');
-      refresh();
+      reloadApp();
+      reloadOps();
+      reloadObs();
+      reloadEvents();
     } catch (err: any) {
       setError(err instanceof Error ? err.message : `Failed to ${action} application`);
     } finally {
@@ -184,7 +182,7 @@ export default function ApplicationDetail() {
           <button className="btn btn-ghost btn-sm" onClick={() => handleAction('stop')} disabled={submitting}>Stop</button>
           <button className="btn btn-ghost btn-sm" onClick={() => handleAction('restart')} disabled={submitting}>Restart</button>
           <button className="btn btn-ghost btn-sm" onClick={() => handleAction('remove')} disabled={submitting}>Remove</button>
-          <button className="btn btn-ghost btn-sm" onClick={refresh}>Refresh</button>
+          <button className="btn btn-ghost btn-sm" onClick={() => { reloadApp(); reloadOps(); reloadObs(); reloadEvents(); }}>Refresh</button>
         </div>
       </div>
 
@@ -221,11 +219,11 @@ export default function ApplicationDetail() {
           <div className="card">
             <div className="card-header">Placements</div>
             <div className="card-body">
-              {appData && 'placements' in appData ? (
+              {placementsData.length ? (
                 <table>
                   <thead><tr><th>Replica</th><th>Node</th><th>Mode</th><th>State</th><th>Updated</th></tr></thead>
                   <tbody>
-                    {(appData as any).placements?.map((p: any) => (
+                    {placementsData.map((p: any) => (
                       <tr key={`${p.appId}-${p.replicaIndex}`}>
                         <td>{p.replicaIndex}</td>
                         <td><span className="mono">{p.nodeId}</span></td>

@@ -48,11 +48,11 @@ interface MonitoringData {
 }
 
 export default function Monitoring() {
-  const { settings, refresh } = useDashboard();
+  const { settings } = useDashboard();
   const [node, setNode] = useState('');
   const [limit, setLimit] = useState(settings.defaultLimit);
   const url = `/api/monitoring?limit=${limit}${node ? `&node_id=${encodeURIComponent(node)}` : ''}`;
-  const { data, error, loading } = useDashboardData<MonitoringData>(url);
+  const { data, error, loading, reload } = useDashboardData<MonitoringData>(url);
 
   const nodeIds = useMemo(() => {
     const ids = new Set<string>();
@@ -66,7 +66,7 @@ export default function Monitoring() {
   }, [data]);
 
   if (loading) return <div className="loading"><div className="spinner" />Loading monitoring…</div>;
-  if (error || !data) return <div className="error-panel"><span>{error || 'Failed to load monitoring'}</span><button className="btn btn-sm" onClick={refresh}>Retry</button></div>;
+  if (error || !data) return <div className="error-panel"><span>{error || 'Failed to load monitoring'}</span>          <button className="btn btn-sm" onClick={reload}>Retry</button></div>;
 
   const gaps = Object.entries(data.monitoring_gaps || {}).flatMap(([id, values]) =>
     values.map(value => ({ node_id: id, ...value }))
@@ -85,7 +85,7 @@ export default function Monitoring() {
           <select aria-label="Result limit" value={limit} onChange={event => setLimit(Number(event.target.value))}>
             {[25, 50, 100, 200].map(value => <option key={value} value={value}>{value} rows</option>)}
           </select>
-          <button className="btn btn-ghost btn-sm" onClick={refresh}>Refresh</button>
+          <button className="btn btn-ghost btn-sm" onClick={reload}>Refresh</button>
         </div>
       </div>
 

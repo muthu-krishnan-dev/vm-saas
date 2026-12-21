@@ -42,11 +42,10 @@ interface OverviewData {
 }
 
 export default function Overview() {
-  const { data, error, loading } = useDashboardData<OverviewData>('/api/overview');
-  const { refresh } = useDashboard();
+  const { data, error, loading, reload } = useDashboardData<OverviewData>('/api/overview');
 
   if (loading) return <div className="loading"><div className="spinner" />Loading overview…</div>;
-  if (error || !data) return <div className="error-panel"><span>{error || 'Failed to load overview'}</span><button className="btn btn-sm" onClick={refresh}>Retry</button></div>;
+  if (error || !data) return <div className="error-panel"><span>{error || 'Failed to load overview'}</span><button className="btn btn-sm" onClick={reload}>Retry</button></div>;
 
   const { counts, leader, rotation } = data;
   const cards = [
@@ -66,7 +65,7 @@ export default function Overview() {
         <h2>Overview</h2>
         <div className="section-actions">
           <span className="muted">Updated {formatTime(data.generated_at)}</span>
-          <button className="btn btn-ghost btn-sm" onClick={refresh}>Refresh</button>
+          <button className="btn btn-ghost btn-sm" onClick={reload}>Refresh</button>
         </div>
       </div>
 

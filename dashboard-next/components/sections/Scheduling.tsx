@@ -29,9 +29,8 @@ interface AppsData {
 }
 
 export default function Scheduling() {
-  const { refresh } = useDashboard();
-  const { data: nodesData, loading: nodesLoading } = useDashboardData<NodesData>('/api/nodes');
-  const { data: appsData, loading: appsLoading } = useDashboardData<AppsData>('/api/v1/applications');
+  const { data: nodesData, loading: nodesLoading, reload: reloadNodes } = useDashboardData<NodesData>('/api/nodes');
+  const { data: appsData, loading: appsLoading, reload: reloadApps } = useDashboardData<AppsData>('/api/v1/applications');
   const [query, setQuery] = useState('');
 
   const loading = nodesLoading || appsLoading;
@@ -76,7 +75,7 @@ export default function Scheduling() {
           <span className="badge">{filtered.length}</span>
           <span className="muted">{nodes.length} nodes</span>
           <input className="search-input" type="search" value={query} placeholder="Search placements" onChange={e => setQuery(e.target.value)} />
-          <button className="btn btn-ghost btn-sm" onClick={refresh}>Refresh</button>
+          <button className="btn btn-ghost btn-sm" onClick={() => { reloadNodes(); reloadApps(); }}>Refresh</button>
         </div>
       </div>
 

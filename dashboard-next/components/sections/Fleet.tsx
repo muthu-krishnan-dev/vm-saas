@@ -56,8 +56,8 @@ interface NodeDetailData {
 }
 
 export default function Fleet() {
-  const { data, error, loading } = useDashboardData<NodesData>('/api/nodes');
-  const { refresh, settings } = useDashboard();
+  const { data, error, loading, reload } = useDashboardData<NodesData>('/api/nodes');
+  const { settings } = useDashboard();
   const [view, setView] = useState<'table' | 'cards'>('table');
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<string | null>(null);
@@ -72,7 +72,7 @@ export default function Fleet() {
   }, [data?.nodes, query]);
 
   if (loading) return <div className="loading"><div className="spinner" />Loading fleet…</div>;
-  if (error || !data) return <div className="error-panel"><span>{error || 'Failed to load fleet'}</span><button className="btn btn-sm" onClick={refresh}>Retry</button></div>;
+  if (error || !data) return <div className="error-panel"><span>{error || 'Failed to load fleet'}</span>          <button className="btn btn-sm" onClick={reload}>Retry</button></div>;
 
   return (
     <section className="content-section">
@@ -91,7 +91,7 @@ export default function Fleet() {
             <button className={view === 'table' ? 'active' : ''} onClick={() => setView('table')}>Table</button>
             <button className={view === 'cards' ? 'active' : ''} onClick={() => setView('cards')}>Cards</button>
           </div>
-          <button className="btn btn-ghost btn-sm" onClick={refresh}>Refresh</button>
+          <button className="btn btn-ghost btn-sm" onClick={reload}>Refresh</button>
         </div>
       </div>
 

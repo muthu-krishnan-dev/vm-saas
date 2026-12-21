@@ -64,13 +64,20 @@ export function useDashboard(): DashboardContextValue {
   return value;
 }
 
-export function useDashboardData<T>(url: string) {
-  const { refreshKey, settings } = useDashboard();
+export function useDashboardData<T>(url: string, externalRefreshKey?: number) {
+  const { settings } = useDashboard();
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshKey, setRefreshKey] = useState(0);
 
   useEffect(() => {
+    if (!url) {
+      setData(null);
+      setError(null);
+      setLoading(false);
+      return;
+    }
     let active = true;
     setLoading(true);
     setError(null);
@@ -87,9 +94,11 @@ export function useDashboardData<T>(url: string) {
     return () => {
       active = false;
     };
-  }, [url, refreshKey, settings.staleThreshold, settings.defaultLimit, settings.chartPoints]);
+  }, [url, refreshKey, externalRefreshKey, settings.staleThreshold, settings.defaultLimit, settings.chartPoints]);
 
-  return { data, error, loading, reload: () => undefined };
+  const reload = useCallback(() => setRefreshKey(k => k + 1), []);
+
+  return { data, error, loading, reload };
 }
 
 const sections = [
@@ -243,6 +252,8 @@ export default function DashboardShell({ children }: { children: ReactNode }) {
       return;
     }
     sessionStorage.removeItem('dashUser');
+    sessionStorage.removeItem('dashToken');
+    sessionStorage.removeItem('dashRole');
     router.replace('/login/');
     router.refresh();
   };

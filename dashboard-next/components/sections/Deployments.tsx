@@ -29,7 +29,7 @@ interface DeploymentsData {
 
 export default function Deployments() {
   const { refresh, showToast } = useDashboard();
-  const { data, error, loading } = useDashboardData<DeploymentsData>('/api/v1/deployments');
+  const { data, error, loading, reload } = useDashboardData<DeploymentsData>('/api/v1/deployments');
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
 
@@ -62,7 +62,7 @@ export default function Deployments() {
             <option value="">All statuses</option>
             {statuses.map(s => <option key={s} value={s}>{s}</option>)}
           </select>
-          <button className="btn btn-ghost btn-sm" onClick={refresh}>Refresh</button>
+          <button className="btn btn-ghost btn-sm" onClick={reload}>Refresh</button>
         </div>
       </div>
 
