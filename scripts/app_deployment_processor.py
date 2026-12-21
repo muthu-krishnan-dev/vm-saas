@@ -122,13 +122,15 @@ def process_once(control_conn, registry_conn, worker_id: str, generation: int) -
             image_ref = payload.get("image") or payload.get("imageRef")
         try:
             platform.update_deployment_request_status(rid, "CLAIMED", expected_status="PENDING", leader_generation=generation, claimed_by=worker_id)
-            if not image_ref:
-                platform.update_deployment_request_status(rid, "FAILED", expected_status="CLAIMED", leader_generation=generation, error="no image reference resolved")
-                out["failed"] += 1
-                continue
             app = reg.get(app_id)
             if not app:
                 platform.update_deployment_request_status(rid, "FAILED", expected_status="CLAIMED", leader_generation=generation, error="application not found")
+                out["failed"] += 1
+                continue
+            if not image_ref:
+                image_ref = app.get("image")
+            if not image_ref:
+                platform.update_deployment_request_status(rid, "FAILED", expected_status="CLAIMED", leader_generation=generation, error="no image reference resolved")
                 out["failed"] += 1
                 continue
             if app.get("image") != image_ref:
