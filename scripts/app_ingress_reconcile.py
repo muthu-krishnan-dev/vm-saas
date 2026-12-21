@@ -162,7 +162,28 @@ def main(argv: list[str] | None = None) -> int:
 
     ts_ips = local_tailscale_ips()
     with registry.connect(db_url_env=args.control_db_url_env) as control_conn, registry.connect() as registry_conn:
-        store = platform.PlatformStore(control_conn)
+        store = platform.PlatformStore(registry_conn, control_conn)
+        # Sync active app domains into desired ingress routes (idempotent).
+        try:
+            domains = store.list_domains()
+        except Exception:
+            domains = []
+        for d in domains:
+            if str(d.get("status") or "").upper() == "REMOVED":
+                continue
+            try:
+                store.upsert_ingress_route(
+                    app_id=str(d["app_id"]),
+                    hostname=str(d["hostname"]),
+                    path_prefix=str(d.get("path_prefix") or "/"),
+                    target_port=int(d.get("target_port") or 80),
+                    environment_name=str(d.get("environment_name") or "default"),
+                    enabled=True,
+                    source="domain-sync",
+                    leader_generation=status.get("generation"),
+                )
+            except Exception:
+                pass
         routes = store.list_ingress_routes(enabled_only=True)
         resolved = []
         for r in routes:
