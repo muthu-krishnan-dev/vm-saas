@@ -981,6 +981,241 @@ impl Db {
         );
         client.query(&sql, &[&app_uuid, &limit]).await.map_err(db_err)
     }
+
+    pub async fn create_build_job_if_absent(&self, request_id: &str, app_id: &str, environment_name: &str, repo_url: &str, ref_val: Option<&str>, commit_sha: Option<&str>, payload: &serde_json::Value) -> Result<Row, String> {
+        let request_uuid = uuid::Uuid::parse_str(request_id).map_err(|e| format!("invalid request_id: {e}"))?;
+        let app_uuid = uuid::Uuid::parse_str(app_id).map_err(|e| format!("invalid app_id: {e}"))?;
+        let client = self.control().await?;
+        let sql = format!(
+            "INSERT INTO {}.build_jobs (request_id, app_id, environment_name, repo_url, ref, commit_sha, payload) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb) \
+             ON CONFLICT (request_id, commit_sha, ref) DO UPDATE SET updated_at=now() \
+             RETURNING job_id, request_id, app_id, environment_name, source_id, repo_url, ref, commit_sha, image_ref, status, attempts, claimed_by, claim_expires_at, leader_generation, payload, result, error, log_ref, created_at, updated_at, started_at, finished_at",
+            self.control_schema
+        );
+        client.query_one(&sql, &[&request_uuid, &app_uuid, &environment_name, &repo_url, &ref_val, &commit_sha, payload]).await.map_err(db_err)
+    }
+
+    pub async fn claim_next_build_job(&self, worker_id: &str, generation: i64, claim_ttl_seconds: i64) -> Result<Option<Row>, String> {
+        let client = self.control().await?;
+        let row = client.query_opt(
+            &format!(
+                "UPDATE {}.build_jobs SET status='CLAIMED', claimed_by=$1, claim_expires_at=now() + ($2::text::interval), updated_at=now(), leader_generation=$3 \
+                 WHERE job_id = ( \
+                     SELECT job_id FROM {}.build_jobs WHERE status='PENDING' ORDER BY created_at ASC LIMIT 1 FOR UPDATE SKIP LOCKED \
+                 ) RETURNING job_id, request_id, app_id, environment_name, source_id, repo_url, ref, commit_sha, image_ref, status, attempts, claimed_by, claim_expires_at, leader_generation, payload, result, error, log_ref, created_at, updated_at, started_at, finished_at",
+                self.control_schema, self.control_schema
+            ),
+            &[&worker_id, &format!("{} seconds", claim_ttl_seconds), &generation],
+        ).await.map_err(db_err)?;
+        Ok(row)
+    }
+
+    pub async fn mark_build_job_running(&self, job_id: &uuid::Uuid, generation: i64) -> Result<Row, String> {
+        let client = self.control().await?;
+        let row = client.query_one(
+            &format!(
+                "UPDATE {}.build_jobs SET status='BUILDING', started_at=now(), updated_at=now(), leader_generation=$2 \
+                 WHERE job_id=$1 AND status='CLAIMED' AND (claim_expires_at IS NULL OR claim_expires_at > now()) \
+                 RETURNING job_id, request_id, app_id, environment_name, source_id, repo_url, ref, commit_sha, image_ref, status, attempts, claimed_by, claim_expires_at, leader_generation, payload, result, error, log_ref, created_at, updated_at, started_at, finished_at",
+                self.control_schema
+            ),
+            &[job_id, &generation],
+        ).await.map_err(db_err)?;
+        Ok(row)
+    }
+
+    pub async fn finish_build_job(&self, job_id: &uuid::Uuid, status: &str, image_ref: Option<&str>, result: &serde_json::Value, error: Option<&str>) -> Result<Row, String> {
+        let client = self.control().await?;
+        let row = client.query_one(
+            &format!(
+                "UPDATE {}.build_jobs SET status=$2, image_ref=COALESCE($3, image_ref), result=$4::jsonb, error=$5, updated_at=now(), finished_at=now() \
+                 WHERE job_id=$1 \
+                 RETURNING job_id, request_id, app_id, environment_name, source_id, repo_url, ref, commit_sha, image_ref, status, attempts, claimed_by, claim_expires_at, leader_generation, payload, result, error, log_ref, created_at, updated_at, started_at, finished_at",
+                self.control_schema
+            ),
+            &[job_id, &status, &image_ref, result, &error],
+        ).await.map_err(db_err)?;
+        Ok(row)
+    }
+
+    pub async fn list_build_jobs(&self, app_id: Option<&str>, request_id: Option<&str>, limit: i64) -> Result<Vec<Row>, String> {
+        let client = self.control().await?;
+        let app_uuid = match app_id { Some(v) => Some(uuid::Uuid::parse_str(v).map_err(|e| format!("invalid app_id: {e}"))?), None => None };
+        let request_uuid = match request_id { Some(v) => Some(uuid::Uuid::parse_str(v).map_err(|e| format!("invalid request_id: {e}"))?), None => None };
+        let sql = format!(
+            "SELECT job_id, request_id, app_id, environment_name, source_id, repo_url, ref, commit_sha, image_ref, status, attempts, claimed_by, claim_expires_at, leader_generation, payload, result, error, log_ref, created_at, updated_at, started_at, finished_at \
+             FROM {}.build_jobs WHERE ($1::uuid IS NULL OR app_id=$1::uuid) AND ($2::uuid IS NULL OR request_id=$2::uuid) ORDER BY created_at DESC LIMIT $3",
+            self.control_schema
+        );
+        client.query(&sql, &[&app_uuid, &request_uuid, &limit]).await.map_err(db_err)
+    }
+
+    pub async fn create_backup_plan(&self, app_id: &str, environment_name: &str, name: &str, schedule_cron: Option<&str>, retention_days: i32, config: &serde_json::Value) -> Result<Row, String> {
+        let app_uuid = uuid::Uuid::parse_str(app_id).map_err(|e| format!("invalid app_id: {e}"))?;
+        let client = self.control().await?;
+        let sql = format!(
+            "INSERT INTO {}.backup_plans (app_id, environment_name, name, schedule_cron, retention_days, config) \
+             VALUES ($1,$2,$3,$4,$5,$6::jsonb) \
+             RETURNING plan_id, app_id, environment_name, name, schedule_cron, retention_days, enabled, config, leader_generation, created_at, updated_at",
+            self.control_schema
+        );
+        client.query_one(&sql, &[&app_uuid, &environment_name, &name, &schedule_cron, &retention_days, config]).await.map_err(db_err)
+    }
+
+    pub async fn list_backup_plans(&self, app_id: Option<&str>, limit: i64) -> Result<Vec<Row>, String> {
+        let client = self.control().await?;
+        let app_uuid = match app_id { Some(v) => Some(uuid::Uuid::parse_str(v).map_err(|e| format!("invalid app_id: {e}"))?), None => None };
+        let sql = format!(
+            "SELECT plan_id, app_id, environment_name, name, schedule_cron, retention_days, enabled, config, leader_generation, created_at, updated_at \
+             FROM {}.backup_plans WHERE ($1::uuid IS NULL OR app_id=$1::uuid) ORDER BY created_at DESC LIMIT $2",
+            self.control_schema
+        );
+        client.query(&sql, &[&app_uuid, &limit]).await.map_err(db_err)
+    }
+
+    pub async fn create_backup_run(&self, plan_id: &str, app_id: &str, environment_name: &str) -> Result<Row, String> {
+        let plan_uuid = uuid::Uuid::parse_str(plan_id).map_err(|e| format!("invalid plan_id: {e}"))?;
+        let app_uuid = uuid::Uuid::parse_str(app_id).map_err(|e| format!("invalid app_id: {e}"))?;
+        let client = self.control().await?;
+        let sql = format!(
+            "INSERT INTO {}.backup_runs (plan_id, app_id, environment_name) VALUES ($1,$2,$3) \
+             RETURNING run_id, plan_id, app_id, environment_name, status, artifact_uri, size_bytes, checksum, started_at, finished_at, error, created_at",
+            self.control_schema
+        );
+        client.query_one(&sql, &[&plan_uuid, &app_uuid, &environment_name]).await.map_err(db_err)
+    }
+
+    pub async fn list_backup_runs(&self, app_id: Option<&str>, plan_id: Option<&str>, limit: i64) -> Result<Vec<Row>, String> {
+        let client = self.control().await?;
+        let app_uuid = match app_id { Some(v) => Some(uuid::Uuid::parse_str(v).map_err(|e| format!("invalid app_id: {e}"))?), None => None };
+        let plan_uuid = match plan_id { Some(v) => Some(uuid::Uuid::parse_str(v).map_err(|e| format!("invalid plan_id: {e}"))?), None => None };
+        let sql = format!(
+            "SELECT run_id, plan_id, app_id, environment_name, status, artifact_uri, size_bytes, checksum, started_at, finished_at, error, created_at \
+             FROM {}.backup_runs WHERE ($1::uuid IS NULL OR app_id=$1::uuid) AND ($2::uuid IS NULL OR plan_id=$2::uuid) ORDER BY created_at DESC LIMIT $3",
+            self.control_schema
+        );
+        client.query(&sql, &[&app_uuid, &plan_uuid, &limit]).await.map_err(db_err)
+    }
+
+    pub async fn finish_backup_run(&self, run_id: &uuid::Uuid, status: &str, artifact_uri: Option<&str>, size_bytes: Option<i64>, checksum: Option<&str>, error: Option<&str>) -> Result<Row, String> {
+        let client = self.control().await?;
+        let row = client.query_one(
+            &format!(
+                "UPDATE {}.backup_runs SET status=$2, artifact_uri=COALESCE($3, artifact_uri), size_bytes=COALESCE($4, size_bytes), checksum=COALESCE($5, checksum), error=$6, finished_at=now(), updated_at=now() \
+                 WHERE run_id=$1 RETURNING run_id, plan_id, app_id, environment_name, status, artifact_uri, size_bytes, checksum, started_at, finished_at, error, created_at",
+                self.control_schema
+            ),
+            &[run_id, &status, &artifact_uri, &size_bytes, &checksum, &error],
+        ).await.map_err(db_err)?;
+        Ok(row)
+    }
+
+    pub async fn set_retention_policy(&self, scope: &str, target_table: &str, days: i32, enabled: bool, updated_by: Option<&str>) -> Result<Row, String> {
+        let client = self.control().await?;
+        let row = client.query_one(
+            &format!(
+                "INSERT INTO {}.retention_policies (scope, target_table, days, enabled, updated_by) VALUES ($1,$2,$3,$4,$5) \
+                 ON CONFLICT (scope, target_table) DO UPDATE SET days=EXCLUDED.days, enabled=EXCLUDED.enabled, updated_by=EXCLUDED.updated_by, updated_at=now() \
+                 RETURNING policy_id, scope, target_table, days, enabled, updated_by, updated_at",
+                self.control_schema
+            ),
+            &[&scope, &target_table, &days, &enabled, &updated_by],
+        ).await.map_err(db_err)?;
+        Ok(row)
+    }
+
+    pub async fn list_retention_policies(&self) -> Result<Vec<Row>, String> {
+        let client = self.control().await?;
+        let sql = format!(
+            "SELECT policy_id, scope, target_table, days, enabled, updated_by, updated_at FROM {}.retention_policies ORDER BY scope, target_table",
+            self.control_schema
+        );
+        client.query(&sql, &[]).await.map_err(db_err)
+    }
+
+    pub async fn record_prune_run(&self, scope: &str, target_table: &str, deleted_rows: i64, status: &str, error: Option<&str>) -> Result<Row, String> {
+        let client = self.control().await?;
+        let sql = format!(
+            "INSERT INTO {}.prune_runs (scope, target_table, deleted_rows, status, error) VALUES ($1,$2,$3,$4,$5) \
+             RETURNING prune_id, scope, target_table, started_at, finished_at, deleted_rows, status, error",
+            self.control_schema
+        );
+        client.query_one(&sql, &[&scope, &target_table, &deleted_rows, &status, &error]).await.map_err(db_err)
+    }
+
+    pub async fn create_notification_channel(&self, app_id: Option<&str>, environment_name: &str, name: &str, provider: &str, config: &serde_json::Value) -> Result<Row, String> {
+        let app_uuid = match app_id { Some(v) => Some(uuid::Uuid::parse_str(v).map_err(|e| format!("invalid app_id: {e}"))?), None => None };
+        let client = self.control().await?;
+        let sql = format!(
+            "INSERT INTO {}.notification_channels (app_id, environment_name, name, provider, config) \
+             VALUES ($1,$2,$3,$4,$5::jsonb) \
+             RETURNING channel_id, app_id, environment_name, name, provider, config, enabled, created_at, updated_at",
+            self.control_schema
+        );
+        client.query_one(&sql, &[&app_uuid, &environment_name, &name, &provider, config]).await.map_err(db_err)
+    }
+
+    pub async fn list_notification_channels(&self, app_id: Option<&str>, limit: i64) -> Result<Vec<Row>, String> {
+        let client = self.control().await?;
+        let app_uuid = match app_id { Some(v) => Some(uuid::Uuid::parse_str(v).map_err(|e| format!("invalid app_id: {e}"))?), None => None };
+        let sql = format!(
+            "SELECT channel_id, app_id, environment_name, name, provider, config, enabled, created_at, updated_at \
+             FROM {}.notification_channels WHERE ($1::uuid IS NULL OR app_id=$1::uuid) ORDER BY created_at DESC LIMIT $2",
+            self.control_schema
+        );
+        client.query(&sql, &[&app_uuid, &limit]).await.map_err(db_err)
+    }
+
+    pub async fn create_notification_subscription(&self, app_id: &str, environment_name: &str, channel_id: &str, event_types: &serde_json::Value) -> Result<Row, String> {
+        let app_uuid = uuid::Uuid::parse_str(app_id).map_err(|e| format!("invalid app_id: {e}"))?;
+        let channel_uuid = uuid::Uuid::parse_str(channel_id).map_err(|e| format!("invalid channel_id: {e}"))?;
+        let client = self.control().await?;
+        let sql = format!(
+            "INSERT INTO {}.notification_subscriptions (app_id, environment_name, channel_id, event_types) \
+             VALUES ($1,$2,$3,$4::jsonb) \
+             RETURNING subscription_id, app_id, environment_name, channel_id, event_types, enabled, created_at",
+            self.control_schema
+        );
+        client.query_one(&sql, &[&app_uuid, &environment_name, &channel_uuid, event_types]).await.map_err(db_err)
+    }
+
+    pub async fn list_notification_subscriptions(&self, app_id: Option<&str>, limit: i64) -> Result<Vec<Row>, String> {
+        let client = self.control().await?;
+        let app_uuid = match app_id { Some(v) => Some(uuid::Uuid::parse_str(v).map_err(|e| format!("invalid app_id: {e}"))?), None => None };
+        let sql = format!(
+            "SELECT subscription_id, app_id, environment_name, channel_id, event_types, enabled, created_at \
+             FROM {}.notification_subscriptions WHERE ($1::uuid IS NULL OR app_id=$1::uuid) ORDER BY created_at DESC LIMIT $2",
+            self.control_schema
+        );
+        client.query(&sql, &[&app_uuid, &limit]).await.map_err(db_err)
+    }
+
+    pub async fn record_notification_delivery(&self, subscription_id: &str, channel_id: &str, app_id: &str, environment_name: &str, event_type: &str, dedupe_key: &str) -> Result<Row, String> {
+        let sub_uuid = uuid::Uuid::parse_str(subscription_id).map_err(|e| format!("invalid subscription_id: {e}"))?;
+        let channel_uuid = uuid::Uuid::parse_str(channel_id).map_err(|e| format!("invalid channel_id: {e}"))?;
+        let app_uuid = uuid::Uuid::parse_str(app_id).map_err(|e| format!("invalid app_id: {e}"))?;
+        let client = self.control().await?;
+        let sql = format!(
+            "INSERT INTO {}.notification_deliveries (subscription_id, channel_id, app_id, environment_name, event_type, dedupe_key) \
+             VALUES ($1,$2,$3,$4,$5,$6) \
+             ON CONFLICT (dedupe_key) DO NOTHING \
+             RETURNING delivery_id, subscription_id, channel_id, app_id, environment_name, event_type, dedupe_key, status, attempts, last_error, created_at, updated_at",
+            self.control_schema
+        );
+        client.query_one(&sql, &[&sub_uuid, &channel_uuid, &app_uuid, &environment_name, &event_type, &dedupe_key]).await.map_err(db_err)
+    }
+
+    pub async fn list_notification_deliveries(&self, app_id: Option<&str>, limit: i64) -> Result<Vec<Row>, String> {
+        let client = self.control().await?;
+        let app_uuid = match app_id { Some(v) => Some(uuid::Uuid::parse_str(v).map_err(|e| format!("invalid app_id: {e}"))?), None => None };
+        let sql = format!(
+            "SELECT delivery_id, subscription_id, channel_id, app_id, environment_name, event_type, dedupe_key, status, attempts, last_error, created_at, updated_at \
+             FROM {}.notification_deliveries WHERE ($1::uuid IS NULL OR app_id=$1::uuid) ORDER BY created_at DESC LIMIT $2",
+            self.control_schema
+        );
+        client.query(&sql, &[&app_uuid, &limit]).await.map_err(db_err)
+    }
 }
 
 fn db_err<E: std::fmt::Debug + std::fmt::Display>(e: E) -> String {

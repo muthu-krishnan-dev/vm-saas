@@ -45,7 +45,8 @@ def should_run(status: dict, hostname: str) -> bool:
 
 
 def build_commands(*, root: Path, control_db_url_env: str, output: str, caddy_admin: str,
-                   ingress_dry_run: bool, dns_enabled: bool, dns_apply: bool) -> list[list[str]]:
+                   ingress_dry_run: bool, dns_enabled: bool, dns_apply: bool,
+                   build_enabled: bool = False, registry_db_url_env: str = "NEON_REGISTRY_DATABASE_URL") -> list[list[str]]:
     scripts = root / "scripts"
     commands = [
         [sys.executable, str(scripts / "app_deployment_processor.py"), "--once", "--control-db-url-env", control_db_url_env],
@@ -59,6 +60,9 @@ def build_commands(*, root: Path, control_db_url_env: str, output: str, caddy_ad
         if dns_apply:
             command.append("--apply")
         commands.append(command)
+    if build_enabled:
+        commands.append([sys.executable, str(scripts / "app_build_worker.py"), "--once", "--control-db-url-env", control_db_url_env,
+                         "--registry-db-url-env", registry_db_url_env])
     return commands
 
 
@@ -69,12 +73,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", default=str(ROOT / "state" / "caddy-apps.json"))
     parser.add_argument("--caddy-admin", default=os.environ.get("CADDY_ADMIN_URL", "http://127.0.0.1:2019"))
     parser.add_argument("--control-db-url-env", default=leadership_mod.DEFAULT_DB_URL_ENV)
+    parser.add_argument("--registry-db-url-env", default="NEON_REGISTRY_DATABASE_URL")
     args = parser.parse_args(argv)
 
     load_envs()
     hostname = os.uname().nodename
     dns_enabled = os.environ.get("APP_DNS_CLOUDFLARE_ENABLED", "") in TRUTHY
     dns_apply = dns_enabled and os.environ.get("APP_DNS_CLOUDFLARE_APPLY", "") in TRUTHY
+    build_enabled = os.environ.get("APP_BUILD_ENABLED", "") in TRUTHY
     stop = False
 
     def _handle(signal_number, frame):
@@ -84,7 +90,7 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _handle)
     signal.signal(signal.SIGINT, _handle)
 
-    print(f"app-platform-service: start host={hostname} poll={args.poll_seconds}s dns={'enabled' if dns_enabled else 'disabled'}", flush=True)
+    print(f"app-platform-service: start host={hostname} poll={args.poll_seconds}s dns={'enabled' if dns_enabled else 'disabled'} build={'enabled' if build_enabled else 'disabled'}", flush=True)
     while not stop:
         status = leadership_mod.leadership_status(db_url_env=args.control_db_url_env)
         if should_run(status, hostname):
@@ -92,6 +98,7 @@ def main(argv: list[str] | None = None) -> int:
                 root=ROOT, control_db_url_env=args.control_db_url_env, output=args.output,
                 caddy_admin=args.caddy_admin, ingress_dry_run=args.ingress_dry_run,
                 dns_enabled=dns_enabled, dns_apply=dns_apply,
+                build_enabled=build_enabled, registry_db_url_env=args.registry_db_url_env,
             )
             for command in commands:
                 try:

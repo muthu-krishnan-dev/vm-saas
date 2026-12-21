@@ -19,10 +19,11 @@ use axum::{
     extract::DefaultBodyLimit,
     http::{HeaderValue, Method, StatusCode},
     middleware,
-    response::IntoResponse,
+    response::{IntoResponse, Json},
     routing::{get, post},
     Router,
 };
+use serde_json::json;
 use tower_http::{services::{ServeDir, ServeFile}, set_header::SetResponseHeaderLayer};
 
 #[derive(Clone)]
@@ -30,6 +31,73 @@ pub struct AppState {
     pub cfg: Arc<config::Config>,
     pub db: Arc<db::Db>,
     pub auth: Arc<auth::AuthState>,
+}
+
+pub async fn openapi_spec() -> impl IntoResponse {
+    Json(json!({
+        "openapi": "3.0.3",
+        "info": {
+            "title": "Fleet Dashboard API",
+            "version": "0.1.0",
+            "description": "Application deployment and management platform API"
+        },
+        "servers": [{"url": "/"}],
+        "tags": [
+            {"name": "platform", "description": "Application platform operations"},
+            {"name": "builds", "description": "Git build jobs"},
+            {"name": "backups", "description": "Backup and restore"},
+            {"name": "retention", "description": "Log and metrics retention"},
+            {"name": "notifications", "description": "Notification channels and deliveries"}
+        ],
+        "paths": {
+            "/api/openapi.json": {"get": {"summary": "OpenAPI spec", "tags": ["platform"]}},
+            "/api/healthz": {"get": {"summary": "Health check", "tags": ["platform"]}},
+            "/api/auth/status": {"get": {"summary": "Auth status", "tags": ["platform"]}},
+            "/api/v1/applications": {
+                "get": {"summary": "List applications", "tags": ["platform"]},
+                "post": {"summary": "Create application", "tags": ["platform"]}
+            },
+            "/api/v1/applications/{id}": {
+                "get": {"summary": "Get application", "tags": ["platform"]},
+                "delete": {"summary": "Delete application", "tags": ["platform"]}
+            },
+            "/api/v1/deployment-requests": {
+                "get": {"summary": "List deployment requests", "tags": ["platform"]},
+                "post": {"summary": "Create deployment request", "tags": ["platform"]}
+            },
+            "/api/v1/build-jobs": {"get": {"summary": "List build jobs", "tags": ["builds"]}},
+            "/api/v1/build-jobs/{id}": {"get": {"summary": "Get build job", "tags": ["builds"]}},
+            "/api/v1/backup-plans": {
+                "get": {"summary": "List backup plans", "tags": ["backups"]},
+                "post": {"summary": "Create backup plan", "tags": ["backups"]}
+            },
+            "/api/v1/backup-runs": {
+                "get": {"summary": "List backup runs", "tags": ["backups"]},
+                "post": {"summary": "Create backup run", "tags": ["backups"]}
+            },
+            "/api/v1/retention/policies": {
+                "get": {"summary": "List retention policies", "tags": ["retention"]},
+                "post": {"summary": "Set retention policy", "tags": ["retention"]}
+            },
+            "/api/v1/notification-channels": {
+                "get": {"summary": "List notification channels", "tags": ["notifications"]},
+                "post": {"summary": "Create notification channel", "tags": ["notifications"]}
+            },
+            "/api/v1/notification-subscriptions": {
+                "get": {"summary": "List notification subscriptions", "tags": ["notifications"]},
+                "post": {"summary": "Create notification subscription", "tags": ["notifications"]}
+            },
+            "/api/v1/notification-deliveries": {"get": {"summary": "List notification deliveries", "tags": ["notifications"]}},
+            "/api/v1/domains": {
+                "get": {"summary": "List domains", "tags": ["platform"]},
+                "post": {"summary": "Create domain", "tags": ["platform"]}
+            },
+            "/api/v1/ingress/routes": {"get": {"summary": "List ingress routes", "tags": ["platform"]}},
+            "/api/v1/platform/audit": {"get": {"summary": "List platform audit events", "tags": ["platform"]}},
+            "/api/v1/events": {"get": {"summary": "List events", "tags": ["platform"]}},
+            "/api/webhooks/github": {"post": {"summary": "GitHub webhook", "tags": ["platform"]}}
+        }
+    }))
 }
 
 pub async fn run_dashboard_server() {
@@ -45,6 +113,7 @@ pub async fn run_dashboard_server() {
     };
 
     let api = Router::new()
+        .route("/api/openapi.json", get(openapi_spec))
         .route("/api/healthz", get(api::healthz))
         .route("/api/auth/status", get(api::auth_status))
         .route("/api/login", post(api::login))
@@ -69,6 +138,14 @@ pub async fn run_dashboard_server() {
         .route("/api/v1/applications/:id/secret-refs/:name", axum::routing::delete(api::delete_app_secret_ref))
         .route("/api/v1/deployments", get(api::deployments))
         .route("/api/v1/deployment-requests", get(api::list_deployment_requests).post(api::create_deployment_request))
+        .route("/api/v1/build-jobs", get(api::list_build_jobs))
+        .route("/api/v1/build-jobs/:id", get(api::get_build_job))
+        .route("/api/v1/backup-plans", get(api::list_backup_plans).post(api::create_backup_plan))
+        .route("/api/v1/backup-runs", get(api::list_backup_runs).post(api::create_backup_run))
+        .route("/api/v1/retention/policies", get(api::list_retention_policies).post(api::set_retention_policy))
+        .route("/api/v1/notification-channels", get(api::list_notification_channels).post(api::create_notification_channel))
+        .route("/api/v1/notification-subscriptions", get(api::list_notification_subscriptions).post(api::create_notification_subscription))
+        .route("/api/v1/notification-deliveries", get(api::list_notification_deliveries))
         .route("/api/v1/domains", get(api::list_app_domains).post(api::create_app_domain))
         .route("/api/v1/ingress/routes", get(api::list_ingress_routes))
         .route("/api/v1/webhook-deliveries", get(api::list_webhook_deliveries))

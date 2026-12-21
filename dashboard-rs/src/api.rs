@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response, Json},
 };
@@ -17,16 +17,19 @@ pub async fn api_not_found() -> impl IntoResponse {
     (StatusCode::NOT_FOUND, Json(json!({"error":"not found"})))
 }
 
-pub async fn auth_status() -> impl IntoResponse {
-    Json(json!({"ok": true, "authenticated": true}))
+pub async fn auth_status(State(state): State<AppState>, headers: HeaderMap, uri: axum::http::Uri) -> Response {
+    match auth::identity(&state, &headers, &uri) {
+        Some(id) => Json(json!({"ok": true, "authenticated": true, "username": id.username, "role": id.role})).into_response(),
+        None => (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized","authenticated": false}))).into_response(),
+    }
 }
 
 pub async fn login(State(state): State<AppState>, headers: HeaderMap, Json(payload): Json<LoginRequest>) -> Response {
     let username = payload.username.unwrap_or_default();
     let password = payload.password.unwrap_or_default();
-    if state.auth.login_enabled && state.auth.username_matches(&username) && state.auth.verify_password(&password) {
-        let session_id = state.auth.create_session(&username);
-        let mut response = Json(json!({"ok": true, "username": username})).into_response();
+    if let Some(identity) = state.auth.authenticate(&username, &password) {
+        let session_id = state.auth.create_session(&identity.username, &identity.role);
+        let mut response = Json(json!({"ok": true, "username": identity.username, "role": identity.role})).into_response();
         response.headers_mut().insert(axum::http::header::SET_COOKIE, auth::session_cookie_header(&headers, Some(&session_id)).parse().unwrap());
         return response;
     }
@@ -51,6 +54,23 @@ pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Respon
 
 fn db_unavailable() -> Response {
     (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":"database unavailable"}))).into_response()
+}
+
+fn require_role(identity: Option<&auth::Identity>, required: &str) -> Option<Response> {
+    let Some(identity) = identity else {
+        return Some((StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response());
+    };
+    let allowed = matches!((required, identity.role.as_str()),
+        ("viewer", "viewer" | "operator" | "admin") |
+        ("operator", "operator" | "admin") |
+        ("admin", "admin"));
+    if allowed { None } else {
+        Some((StatusCode::FORBIDDEN, Json(json!({"error":"forbidden","requiredRole":required}))).into_response())
+    }
+}
+
+fn actor_name(identity: &auth::Identity) -> &str {
+    if identity.username.is_empty() { "system" } else { &identity.username }
 }
 
 pub async fn overview(State(state): State<AppState>) -> Response {
@@ -549,8 +569,10 @@ fn redact_spec_for_response(spec: &Value) -> Value {
 
 pub async fn create_application(
     State(state): State<AppState>,
+    Extension(identity): Extension<auth::Identity>,
     axum::extract::Json(payload): axum::extract::Json<serde_json::Value>,
 ) -> Response {
+    let actor = actor_name(&identity);
     let name = payload.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let description = payload.get("description").and_then(|v| v.as_str()).unwrap_or("");
     let environment = payload.get("environment").and_then(|v| v.as_str()).unwrap_or("default");
@@ -599,7 +621,7 @@ pub async fn create_application(
                 None,
                 "application_registered",
                 &json!({"name": name, "image": image}),
-                None,
+                Some(actor),
                 None,
             ).await;
             Json(json!({
@@ -628,8 +650,10 @@ pub async fn create_application(
 
 pub async fn update_application(
     State(state): State<AppState>,
+    Extension(identity): Extension<auth::Identity>,
     axum::extract::Json(payload): axum::extract::Json<serde_json::Value>,
 ) -> Response {
+    let actor = actor_name(&identity);
     let id = payload.get("id").and_then(|v| v.as_str()).unwrap_or("");
     if id.is_empty() || id.contains('/') {
         return (StatusCode::BAD_REQUEST, Json(json!({"error":"application id required in body"}))).into_response();
@@ -666,6 +690,14 @@ pub async fn update_application(
         Ok(Some(row)) => {
             let app_id_str = row.try_get::<_, uuid::Uuid>("app_id").ok().map(|v| v.to_string()).unwrap_or_default();
             let spec: Value = row.try_get::<_, Value>("spec").unwrap_or_else(|_| json!({}));
+            let _ = state.db.record_event(
+                &app_id_str,
+                None,
+                "application_updated",
+                &json!({"fields": ["name", "description", "image", "spec", "desiredState"]}),
+                Some(actor),
+                None,
+            ).await;
             Json(json!({
                 "appId": app_id_str,
                 "environment": row.try_get::<_, String>("environment").unwrap_or_default(),
@@ -687,8 +719,10 @@ pub async fn update_application(
 
 pub async fn delete_application(
     State(state): State<AppState>,
+    Extension(identity): Extension<auth::Identity>,
     Path(id): Path<String>,
 ) -> Response {
+    let actor = actor_name(&identity);
     if id.is_empty() || id.contains('/') {
         return (StatusCode::NOT_FOUND, Json(json!({"error":"not found"}))).into_response();
     }
@@ -702,7 +736,7 @@ pub async fn delete_application(
                 None,
                 "application_removed",
                 &json!({"action": "soft_delete"}),
-                None,
+                Some(actor),
                 None,
             ).await;
             Json(json!({"ok": true, "message": "application marked for removal"})).into_response()
@@ -783,30 +817,34 @@ async fn create_deployment_control_operation(
 
 pub async fn deploy_application(
     State(state): State<AppState>,
+    Extension(identity): Extension<auth::Identity>,
     Path(id): Path<String>,
 ) -> Response {
-    create_deployment_control_operation(&state, &id, "DEPLOY", None).await
+    create_deployment_control_operation(&state, &id, "DEPLOY", Some(actor_name(&identity))).await
 }
 
 pub async fn stop_application(
     State(state): State<AppState>,
+    Extension(identity): Extension<auth::Identity>,
     Path(id): Path<String>,
 ) -> Response {
-    create_deployment_control_operation(&state, &id, "STOP", None).await
+    create_deployment_control_operation(&state, &id, "STOP", Some(actor_name(&identity))).await
 }
 
 pub async fn restart_application(
     State(state): State<AppState>,
+    Extension(identity): Extension<auth::Identity>,
     Path(id): Path<String>,
 ) -> Response {
-    create_deployment_control_operation(&state, &id, "RESTART", None).await
+    create_deployment_control_operation(&state, &id, "RESTART", Some(actor_name(&identity))).await
 }
 
 pub async fn update_application_deploy(
     State(state): State<AppState>,
+    Extension(identity): Extension<auth::Identity>,
     Path(id): Path<String>,
 ) -> Response {
-    create_deployment_control_operation(&state, &id, "DEPLOY", None).await
+    create_deployment_control_operation(&state, &id, "DEPLOY", Some(actor_name(&identity))).await
 }
 
 async fn build_node_views(state: &AppState) -> Result<(Vec<NodeView>, Value, Option<Value>, Vec<NodeRow>), String> {
@@ -1255,7 +1293,8 @@ pub async fn list_app_secret_refs(State(state): State<AppState>, Path(id): Path<
     }
 }
 
-pub async fn upsert_app_secret_ref(State(state): State<AppState>, Path(id): Path<String>, Json(payload): Json<serde_json::Value>) -> Response {
+pub async fn upsert_app_secret_ref(State(state): State<AppState>, Extension(identity): Extension<crate::auth::Identity>, Path(id): Path<String>, Json(payload): Json<serde_json::Value>) -> Response {
+    if let Some(r) = require_role(Some(&identity), "admin") { return r; }
     let name = payload.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
     let provider = payload.get("provider").and_then(|v| v.as_str()).unwrap_or("env");
     let reference = payload.get("ref").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -1263,14 +1302,21 @@ pub async fn upsert_app_secret_ref(State(state): State<AppState>, Path(id): Path
     if !matches!(provider, "env" | "vault" | "file" | "neon" | "sealed") { return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid provider"}))).into_response(); }
     if name.len() > 128 || reference.len() > 512 { return (StatusCode::BAD_REQUEST, Json(json!({"error":"name/ref too long"}))).into_response(); }
     match state.db.upsert_secret_ref(&id, name, provider, reference).await {
-        Ok(row) => Json(row_json(&row, &[("secret_id","secretId"),("app_id","appId"),("name","name"),("provider","provider"),("ref","ref"),("created_at","createdAt"),("updated_at","updatedAt")])).into_response(),
+        Ok(row) => {
+            let _ = state.db.record_event(&id, None, "secret_ref_saved", &json!({"name": name, "provider": provider}), Some(actor_name(&identity)), None).await;
+            Json(row_json(&row, &[("secret_id","secretId"),("app_id","appId"),("name","name"),("provider","provider"),("ref","ref"),("created_at","createdAt"),("updated_at","updatedAt")])).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
     }
 }
 
-pub async fn delete_app_secret_ref(State(state): State<AppState>, Path((id, name)): Path<(String, String)>) -> Response {
+pub async fn delete_app_secret_ref(State(state): State<AppState>, Extension(identity): Extension<crate::auth::Identity>, Path((id, name)): Path<(String, String)>) -> Response {
+    if let Some(r) = require_role(Some(&identity), "admin") { return r; }
     match state.db.delete_secret_ref(&id, &name).await {
-        Ok(true) => Json(json!({"ok": true})).into_response(),
+        Ok(true) => {
+            let _ = state.db.record_event(&id, None, "secret_ref_deleted", &json!({"name": name}), Some(actor_name(&identity)), None).await;
+            Json(json!({"ok": true})).into_response()
+        }
         Ok(false) => (StatusCode::NOT_FOUND, Json(json!({"error":"secret ref not found"}))).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
     }
@@ -1283,7 +1329,8 @@ pub async fn list_app_git_sources(State(state): State<AppState>, Path(id): Path<
     }
 }
 
-pub async fn upsert_app_git_source(State(state): State<AppState>, Path(id): Path<String>, Json(payload): Json<serde_json::Value>) -> Response {
+pub async fn upsert_app_git_source(State(state): State<AppState>, Extension(identity): Extension<auth::Identity>, Path(id): Path<String>, Json(payload): Json<serde_json::Value>) -> Response {
+    let actor = actor_name(&identity);
     let provider = payload.get("provider").and_then(|v| v.as_str()).unwrap_or("github");
     if !matches!(provider, "github" | "git" | "docker_image" | "compose") {
         return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid provider"}))).into_response();
@@ -1298,7 +1345,10 @@ pub async fn upsert_app_git_source(State(state): State<AppState>, Path(id): Path
     let source_id = payload.get("sourceId").and_then(|v| v.as_str());
     let config = payload.get("config").cloned().unwrap_or_else(|| json!({}));
     match state.db.upsert_app_git_source(&id, source_id, provider, &repo_url, branch, auto_deploy, commit_sha, deploy_key_ref, webhook_secret_ref, &config).await {
-        Ok(row) => Json(row_json(&row, &[("source_id","sourceId"),("app_id","appId"),("provider","provider"),("repo_url","repoUrl"),("branch","branch"),("commit_sha","commitSha"),("deploy_key_ref","deployKeyRef"),("webhook_secret_ref","webhookSecretRef"),("auto_deploy","autoDeploy"),("config","config"),("created_at","createdAt"),("updated_at","updatedAt")])).into_response(),
+        Ok(row) => {
+            let _ = state.db.record_event(&id, None, "git_source_saved", &json!({"provider": provider, "repoUrl": repo_url}), Some(actor), None).await;
+            Json(row_json(&row, &[("source_id","sourceId"),("app_id","appId"),("provider","provider"),("repo_url","repoUrl"),("branch","branch"),("commit_sha","commitSha"),("deploy_key_ref","deployKeyRef"),("webhook_secret_ref","webhookSecretRef"),("auto_deploy","autoDeploy"),("config","config"),("created_at","createdAt"),("updated_at","updatedAt")])).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
     }
 }
@@ -1327,13 +1377,17 @@ pub async fn list_app_environments(State(state): State<AppState>, Path(id): Path
     }
 }
 
-pub async fn create_app_environment(State(state): State<AppState>, Path(id): Path<String>, Json(payload): Json<serde_json::Value>) -> Response {
+pub async fn create_app_environment(State(state): State<AppState>, Extension(identity): Extension<auth::Identity>, Path(id): Path<String>, Json(payload): Json<serde_json::Value>) -> Response {
+    let actor = actor_name(&identity);
     let name = payload.get("name").and_then(|v| v.as_str()).unwrap_or("");
     if name.is_empty() || name.len() > 63 { return (StatusCode::BAD_REQUEST, Json(json!({"error":"name required (1-63 chars)"}))).into_response(); }
     let desired_state = payload.get("desiredState").and_then(|v| v.as_str()).unwrap_or("RUNNING");
     let config = payload.get("config").cloned().unwrap_or_else(|| json!({}));
     match state.db.create_app_environment(&id, name, desired_state, &config).await {
-        Ok(row) => Json(row_json(&row, &[("id","id"),("app_id","appId"),("name","name"),("desired_state","desiredState"),("config","config"),("created_at","createdAt"),("updated_at","updatedAt")])).into_response(),
+        Ok(row) => {
+            let _ = state.db.record_event(&id, None, "environment_saved", &json!({"name": name, "desiredState": desired_state}), Some(actor), None).await;
+            Json(row_json(&row, &[("id","id"),("app_id","appId"),("name","name"),("desired_state","desiredState"),("config","config"),("created_at","createdAt"),("updated_at","updatedAt")])).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
     }
 }
@@ -1346,7 +1400,8 @@ pub async fn list_app_domains(State(state): State<AppState>, Query(q): Query<Has
     }
 }
 
-pub async fn create_app_domain(State(state): State<AppState>, Json(payload): Json<serde_json::Value>) -> Response {
+pub async fn create_app_domain(State(state): State<AppState>, Extension(identity): Extension<auth::Identity>, Json(payload): Json<serde_json::Value>) -> Response {
+    let actor = actor_name(&identity);
     let app_id = payload.get("appId").and_then(|v| v.as_str()).unwrap_or("");
     let env = payload.get("environmentName").and_then(|v| v.as_str()).unwrap_or("default");
     let hostname = payload.get("hostname").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase();
@@ -1359,6 +1414,7 @@ pub async fn create_app_domain(State(state): State<AppState>, Json(payload): Jso
         Ok(row) => {
             // also upsert desired ingress route (target host resolved later by leader)
             let _ = state.db.upsert_ingress_route(app_id, env, &hostname, path_prefix, None, target_port, None, true, "api").await;
+            let _ = state.db.record_event(app_id, None, "domain_saved", &json!({"hostname": hostname, "environmentName": env}), Some(actor), None).await;
             Json(row_json(&row, &[("domain_id","domainId"),("app_id","appId"),("environment_name","environmentName"),("hostname","hostname"),("path_prefix","pathPrefix"),("target_port","targetPort"),("tls_enabled","tlsEnabled"),("tls_mode","tlsMode"),("status","status"),("dns_record_id","dnsRecordId"),("last_error","lastError"),("config","config"),("enabled","enabled"),("created_at","createdAt"),("updated_at","updatedAt")])).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
@@ -1372,14 +1428,15 @@ pub async fn list_ingress_routes(State(state): State<AppState>, Query(q): Query<
     }
 }
 
-pub async fn create_deployment_request(State(state): State<AppState>, Json(payload): Json<serde_json::Value>) -> Response {
+pub async fn create_deployment_request(State(state): State<AppState>, Extension(identity): Extension<auth::Identity>, Json(payload): Json<serde_json::Value>) -> Response {
+    let actor = actor_name(&identity);
     let app_id = payload.get("appId").and_then(|v| v.as_str()).unwrap_or("");
     let env = payload.get("environmentName").and_then(|v| v.as_str()).unwrap_or("default");
     let source_type = payload.get("sourceType").and_then(|v| v.as_str()).unwrap_or("manual");
     let source_ref = payload.get("sourceRef").and_then(|v| v.as_str());
     let commit_sha = payload.get("commitSha").and_then(|v| v.as_str());
     let image_ref = payload.get("imageRef").and_then(|v| v.as_str());
-    let requested_by = payload.get("requestedBy").and_then(|v| v.as_str());
+    let requested_by = payload.get("requestedBy").and_then(|v| v.as_str()).or(Some(actor));
     let mut payload_body = payload.get("payload").cloned().unwrap_or_else(|| json!({})).as_object().cloned().unwrap_or_default();
     if let Some(image) = image_ref {
         payload_body.insert("image".to_string(), json!(image));
@@ -1389,7 +1446,10 @@ pub async fn create_deployment_request(State(state): State<AppState>, Json(paylo
     if app_id.is_empty() { return (StatusCode::BAD_REQUEST, Json(json!({"error":"appId required"}))).into_response(); }
     let idempotency_key = payload.get("idempotencyKey").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| format!("manual:{}:{}:{}", app_id, env, uuid::Uuid::new_v4()));
     match state.db.create_deployment_request(app_id, env, source_type, source_ref, commit_sha, image_ref, requested_by, &idempotency_key, &payload_body).await {
-        Ok(row) => (StatusCode::ACCEPTED, Json(row_json(&row, &[("request_id","requestId"),("app_id","appId"),("environment_name","environmentName"),("source_type","sourceType"),("source_ref","sourceRef"),("commit_sha","commitSha"),("image_ref","imageRef"),("status","status"),("requested_by","requestedBy"),("leader_generation","leaderGeneration"),("claimed_by","claimedBy"),("idempotency_key","idempotencyKey"),("payload","payload"),("result","result"),("error","error"),("created_at","createdAt"),("updated_at","updatedAt"),("started_at","startedAt"),("finished_at","finishedAt")]))).into_response(),
+        Ok(row) => {
+            let _ = state.db.record_event(app_id, None, "deployment_requested", &json!({"sourceType": source_type, "imageRef": image_ref}), Some(actor), None).await;
+            (StatusCode::ACCEPTED, Json(row_json(&row, &[("request_id","requestId"),("app_id","appId"),("environment_name","environmentName"),("source_type","sourceType"),("source_ref","sourceRef"),("commit_sha","commitSha"),("image_ref","imageRef"),("status","status"),("requested_by","requestedBy"),("leader_generation","leaderGeneration"),("claimed_by","claimedBy"),("idempotency_key","idempotencyKey"),("payload","payload"),("result","result"),("error","error"),("created_at","createdAt"),("updated_at","updatedAt"),("started_at","startedAt"),("finished_at","finishedAt")]))).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
     }
 }
@@ -1399,6 +1459,162 @@ pub async fn list_deployment_requests(State(state): State<AppState>, Query(q): Q
     let limit = clamp_limit(q.get("limit").cloned(), 50, 200);
     match state.db.list_deployment_requests(app_id, limit).await {
         Ok(rows) => Json(json!({"requests": rows.iter().map(|r| row_json(r, &[("request_id","requestId"),("app_id","appId"),("environment_name","environmentName"),("source_type","sourceType"),("source_ref","sourceRef"),("commit_sha","commitSha"),("image_ref","imageRef"),("status","status"),("requested_by","requestedBy"),("leader_generation","leaderGeneration"),("claimed_by","claimedBy"),("idempotency_key","idempotencyKey"),("payload","payload"),("result","result"),("error","error"),("created_at","createdAt"),("updated_at","updatedAt"),("started_at","startedAt"),("finished_at","finishedAt")])).collect::<Vec<_>>()})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn list_build_jobs(State(state): State<AppState>, Extension(identity): Extension<auth::Identity>, Query(q): Query<HashMap<String,String>>) -> Response {
+    let _ = actor_name(&identity);
+    let app_id = q.get("appId").map(|s| s.as_str());
+    let request_id = q.get("requestId").map(|s| s.as_str());
+    let limit = clamp_limit(q.get("limit").cloned(), 50, 200);
+    match state.db.list_build_jobs(app_id, request_id, limit).await {
+        Ok(rows) => Json(json!({"buildJobs": rows.iter().map(|r| row_json(r, &[("job_id","jobId"),("request_id","requestId"),("app_id","appId"),("environment_name","environmentName"),("source_id","sourceId"),("repo_url","repoUrl"),("ref","ref"),("commit_sha","commitSha"),("image_ref","imageRef"),("status","status"),("attempts","attempts"),("claimed_by","claimedBy"),("leader_generation","leaderGeneration"),("payload","payload"),("result","result"),("error","error"),("log_ref","logRef"),("created_at","createdAt"),("updated_at","updatedAt"),("started_at","startedAt"),("finished_at","finishedAt")])).collect::<Vec<_>>()})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn get_build_job(State(state): State<AppState>, Extension(identity): Extension<auth::Identity>, Path(job_id): Path<String>) -> Response {
+    let _ = actor_name(&identity);
+    let uuid = match uuid::Uuid::parse_str(&job_id) {
+        Ok(u) => u,
+        Err(_) => return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid job id"}))).into_response(),
+    };
+    match state.db.list_build_jobs(None, None, 1).await {
+        Ok(rows) => {
+            let found = rows.iter().find(|r| r.get::<_, uuid::Uuid>("job_id") == uuid);
+            match found {
+                Some(r) => Json(row_json(r, &[("job_id","jobId"),("request_id","requestId"),("app_id","appId"),("environment_name","environmentName"),("source_id","sourceId"),("repo_url","repoUrl"),("ref","ref"),("commit_sha","commitSha"),("image_ref","imageRef"),("status","status"),("attempts","attempts"),("claimed_by","claimedBy"),("leader_generation","leaderGeneration"),("payload","payload"),("result","result"),("error","error"),("log_ref","logRef"),("created_at","createdAt"),("updated_at","updatedAt"),("started_at","startedAt"),("finished_at","finishedAt")])).into_response(),
+                None => (StatusCode::NOT_FOUND, Json(json!({"error":"build job not found"}))).into_response(),
+            }
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn list_backup_plans(State(state): State<AppState>, Extension(identity): Extension<auth::Identity>, Query(q): Query<HashMap<String,String>>) -> Response {
+    let _ = actor_name(&identity);
+    let app_id = q.get("appId").map(|s| s.as_str());
+    let limit = clamp_limit(q.get("limit").cloned(), 50, 200);
+    match state.db.list_backup_plans(app_id, limit).await {
+        Ok(rows) => Json(json!({"backupPlans": rows.iter().map(|r| row_json(r, &[("plan_id","planId"),("app_id","appId"),("environment_name","environmentName"),("name","name"),("schedule_cron","scheduleCron"),("retention_days","retentionDays"),("enabled","enabled"),("config","config"),("leader_generation","leaderGeneration"),("created_at","createdAt"),("updated_at","updatedAt")])).collect::<Vec<_>>()})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn create_backup_plan(State(state): State<AppState>, Extension(identity): Extension<auth::Identity>, Json(payload): Json<serde_json::Value>) -> Response {
+    let _ = actor_name(&identity);
+    let app_id = payload.get("appId").and_then(|v| v.as_str()).unwrap_or("");
+    let env = payload.get("environmentName").and_then(|v| v.as_str()).unwrap_or("default");
+    let name = payload.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let schedule_cron = payload.get("scheduleCron").and_then(|v| v.as_str());
+    let retention_days = payload.get("retentionDays").and_then(|v| v.as_i64()).unwrap_or(7) as i32;
+    let config = payload.get("config").cloned().unwrap_or_else(|| json!({}));
+    if app_id.is_empty() || name.is_empty() { return (StatusCode::BAD_REQUEST, Json(json!({"error":"appId and name required"}))).into_response(); }
+    match state.db.create_backup_plan(app_id, env, name, schedule_cron, retention_days, &config).await {
+        Ok(row) => (StatusCode::CREATED, Json(row_json(&row, &[("plan_id","planId"),("app_id","appId"),("environment_name","environmentName"),("name","name"),("schedule_cron","scheduleCron"),("retention_days","retentionDays"),("enabled","enabled"),("config","config"),("leader_generation","leaderGeneration"),("created_at","createdAt"),("updated_at","updatedAt")]))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn list_backup_runs(State(state): State<AppState>, Extension(identity): Extension<auth::Identity>, Query(q): Query<HashMap<String,String>>) -> Response {
+    let _ = actor_name(&identity);
+    let app_id = q.get("appId").map(|s| s.as_str());
+    let plan_id = q.get("planId").map(|s| s.as_str());
+    let limit = clamp_limit(q.get("limit").cloned(), 50, 200);
+    match state.db.list_backup_runs(app_id, plan_id, limit).await {
+        Ok(rows) => Json(json!({"backupRuns": rows.iter().map(|r| row_json(r, &[("run_id","runId"),("plan_id","planId"),("app_id","appId"),("environment_name","environmentName"),("status","status"),("artifact_uri","artifactUri"),("size_bytes","sizeBytes"),("checksum","checksum"),("started_at","startedAt"),("finished_at","finishedAt"),("error","error"),("created_at","createdAt")])).collect::<Vec<_>>()})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn create_backup_run(State(state): State<AppState>, Extension(identity): Extension<auth::Identity>, Json(payload): Json<serde_json::Value>) -> Response {
+    let _ = actor_name(&identity);
+    let plan_id = payload.get("planId").and_then(|v| v.as_str()).unwrap_or("");
+    let app_id = payload.get("appId").and_then(|v| v.as_str()).unwrap_or("");
+    let env = payload.get("environmentName").and_then(|v| v.as_str()).unwrap_or("default");
+    if plan_id.is_empty() || app_id.is_empty() { return (StatusCode::BAD_REQUEST, Json(json!({"error":"planId and appId required"}))).into_response(); }
+    match state.db.create_backup_run(plan_id, app_id, env).await {
+        Ok(row) => (StatusCode::CREATED, Json(row_json(&row, &[("run_id","runId"),("plan_id","planId"),("app_id","appId"),("environment_name","environmentName"),("status","status"),("artifact_uri","artifactUri"),("size_bytes","sizeBytes"),("checksum","checksum"),("started_at","startedAt"),("finished_at","finishedAt"),("error","error"),("created_at","createdAt")]))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn list_retention_policies(State(state): State<AppState>, Extension(identity): Extension<auth::Identity>) -> Response {
+    let _ = actor_name(&identity);
+    match state.db.list_retention_policies().await {
+        Ok(rows) => Json(json!({"policies": rows.iter().map(|r| row_json(r, &[("policy_id","policyId"),("scope","scope"),("target_table","targetTable"),("days","days"),("enabled","enabled"),("updated_by","updatedBy"),("updated_at","updatedAt")])).collect::<Vec<_>>()})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn set_retention_policy(State(state): State<AppState>, Extension(identity): Extension<auth::Identity>, Json(payload): Json<serde_json::Value>) -> Response {
+    let _ = actor_name(&identity);
+    let scope = payload.get("scope").and_then(|v| v.as_str()).unwrap_or("");
+    let target_table = payload.get("targetTable").and_then(|v| v.as_str()).unwrap_or("");
+    let days = payload.get("days").and_then(|v| v.as_i64()).unwrap_or(30) as i32;
+    let enabled = payload.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let updated_by = payload.get("updatedBy").and_then(|v| v.as_str());
+    if scope.is_empty() || target_table.is_empty() { return (StatusCode::BAD_REQUEST, Json(json!({"error":"scope and targetTable required"}))).into_response(); }
+    match state.db.set_retention_policy(scope, target_table, days, enabled, updated_by).await {
+        Ok(row) => Json(row_json(&row, &[("policy_id","policyId"),("scope","scope"),("target_table","targetTable"),("days","days"),("enabled","enabled"),("updated_by","updatedBy"),("updated_at","updatedAt")])).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn list_notification_channels(State(state): State<AppState>, Extension(identity): Extension<auth::Identity>, Query(q): Query<HashMap<String,String>>) -> Response {
+    let _ = actor_name(&identity);
+    let app_id = q.get("appId").map(|s| s.as_str());
+    let limit = clamp_limit(q.get("limit").cloned(), 50, 200);
+    match state.db.list_notification_channels(app_id, limit).await {
+        Ok(rows) => Json(json!({"channels": rows.iter().map(|r| row_json(r, &[("channel_id","channelId"),("app_id","appId"),("environment_name","environmentName"),("name","name"),("provider","provider"),("config","config"),("enabled","enabled"),("created_at","createdAt"),("updated_at","updatedAt")])).collect::<Vec<_>>()})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn create_notification_channel(State(state): State<AppState>, Extension(identity): Extension<auth::Identity>, Json(payload): Json<serde_json::Value>) -> Response {
+    let _ = actor_name(&identity);
+    let app_id = payload.get("appId").and_then(|v| v.as_str());
+    let env = payload.get("environmentName").and_then(|v| v.as_str()).unwrap_or("default");
+    let name = payload.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let provider = payload.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+    let config = payload.get("config").cloned().unwrap_or_else(|| json!({}));
+    if name.is_empty() || provider.is_empty() { return (StatusCode::BAD_REQUEST, Json(json!({"error":"name and provider required"}))).into_response(); }
+    match state.db.create_notification_channel(app_id, env, name, provider, &config).await {
+        Ok(row) => (StatusCode::CREATED, Json(row_json(&row, &[("channel_id","channelId"),("app_id","appId"),("environment_name","environmentName"),("name","name"),("provider","provider"),("config","config"),("enabled","enabled"),("created_at","createdAt"),("updated_at","updatedAt")]))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn list_notification_subscriptions(State(state): State<AppState>, Extension(identity): Extension<auth::Identity>, Query(q): Query<HashMap<String,String>>) -> Response {
+    let _ = actor_name(&identity);
+    let app_id = q.get("appId").map(|s| s.as_str());
+    let limit = clamp_limit(q.get("limit").cloned(), 50, 200);
+    match state.db.list_notification_subscriptions(app_id, limit).await {
+        Ok(rows) => Json(json!({"subscriptions": rows.iter().map(|r| row_json(r, &[("subscription_id","subscriptionId"),("app_id","appId"),("environment_name","environmentName"),("channel_id","channelId"),("event_types","eventTypes"),("enabled","enabled"),("created_at","createdAt")])).collect::<Vec<_>>()})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn create_notification_subscription(State(state): State<AppState>, Extension(identity): Extension<auth::Identity>, Json(payload): Json<serde_json::Value>) -> Response {
+    let _ = actor_name(&identity);
+    let app_id = payload.get("appId").and_then(|v| v.as_str()).unwrap_or("");
+    let env = payload.get("environmentName").and_then(|v| v.as_str()).unwrap_or("default");
+    let channel_id = payload.get("channelId").and_then(|v| v.as_str()).unwrap_or("");
+    let event_types = payload.get("eventTypes").cloned().unwrap_or_else(|| json!([]));
+    if app_id.is_empty() || channel_id.is_empty() { return (StatusCode::BAD_REQUEST, Json(json!({"error":"appId and channelId required"}))).into_response(); }
+    match state.db.create_notification_subscription(app_id, env, channel_id, &event_types).await {
+        Ok(row) => (StatusCode::CREATED, Json(row_json(&row, &[("subscription_id","subscriptionId"),("app_id","appId"),("environment_name","environmentName"),("channel_id","channelId"),("event_types","eventTypes"),("enabled","enabled"),("created_at","createdAt")]))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn list_notification_deliveries(State(state): State<AppState>, Extension(identity): Extension<auth::Identity>, Query(q): Query<HashMap<String,String>>) -> Response {
+    let _ = actor_name(&identity);
+    let app_id = q.get("appId").map(|s| s.as_str());
+    let limit = clamp_limit(q.get("limit").cloned(), 50, 200);
+    match state.db.list_notification_deliveries(app_id, limit).await {
+        Ok(rows) => Json(json!({"deliveries": rows.iter().map(|r| row_json(r, &[("delivery_id","deliveryId"),("subscription_id","subscriptionId"),("channel_id","channelId"),("app_id","appId"),("environment_name","environmentName"),("event_type","eventType"),("dedupe_key","dedupeKey"),("status","status"),("attempts","attempts"),("last_error","lastError"),("created_at","createdAt"),("updated_at","updatedAt")])).collect::<Vec<_>>()})).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
     }
 }

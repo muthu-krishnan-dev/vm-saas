@@ -16,6 +16,7 @@ import leadership as leadership_mod  # noqa: E402
 from app_platform import PlatformError, PlatformStore, utcnow  # noqa: E402
 from orchestration_store import OrchestrationStore  # noqa: E402
 from orchestration_registry import ApplicationRegistry  # noqa: E402
+from app_builds import BuildConfig, BuildError, build_repo_image  # noqa: E402
 
 
 def load_envs():
@@ -102,7 +103,7 @@ def process_once(control_conn, registry_conn, worker_id: str, generation: int) -
     sync = sync_request_statuses(control_conn, worker_id, generation)
     with control_conn.cursor() as cur:
         cur.execute(
-            f"""SELECT request_id, app_id, environment_name, source_ref, commit_sha, image_ref, payload
+            f"""SELECT request_id, app_id, environment_name, source_type, source_ref, commit_sha, image_ref, payload
                 FROM {platform.cs}.deployment_requests WHERE status='PENDING'
                 ORDER BY created_at ASC LIMIT 20 FOR UPDATE SKIP LOCKED"""
         )
@@ -127,14 +128,43 @@ def process_once(control_conn, registry_conn, worker_id: str, generation: int) -
                 platform.update_deployment_request_status(rid, "FAILED", expected_status="CLAIMED", leader_generation=generation, error="application not found")
                 out["failed"] += 1
                 continue
+            source_type = str(req.get("source_type") or "")
+            if not image_ref and source_type in {"github_push", "git", "manual_git"} and os.environ.get("APP_BUILD_ENABLED", "") in {"1","true","TRUE","yes","YES"}:
+                source = platform.get_preferred_git_source(app_id)
+                repo_url = (source or {}).get("repo_url")
+                if repo_url:
+                    try:
+                        cfg = BuildConfig(
+                            work_root=Path(os.environ.get("APP_BUILD_WORK_ROOT", str(ROOT / "state" / "app-builds"))),
+                            push=os.environ.get("APP_BUILD_PUSH", "") in {"1","true","TRUE","yes","YES"},
+                            registry=os.environ.get("APP_BUILD_REGISTRY", ""),
+                        )
+                        build = build_repo_image(
+                            repo_url=repo_url,
+                            ref=req.get("source_ref") or (source or {}).get("branch"),
+                            commit_sha=req.get("commit_sha"),
+                            app_name=str(app.get("name") or "app"),
+                            request_id=rid,
+                            config=cfg,
+                        )
+                        image_ref = build["image"]
+                        payload = dict(payload)
+                        payload["build"] = build
+                        with control_conn.cursor() as cur:
+                            cur.execute(f"UPDATE {platform.cs}.deployment_requests SET image_ref=%s, commit_sha=COALESCE(%s, commit_sha), payload = payload || %s::jsonb, updated_at=now() WHERE request_id=%s",
+                                        (image_ref, build.get("commitSha"), json.dumps({"build": build, "image": image_ref, "imageRef": image_ref}), rid))
+                    except BuildError as exc:
+                        platform.update_deployment_request_status(rid, "FAILED", expected_status="CLAIMED", leader_generation=generation, error=f"build failed: {exc}")
+                        out["failed"] += 1
+                        continue
             if not image_ref:
                 # Manual redeploys may intentionally reuse the currently configured image.
-                if str(req.get("source_type") or "") == "manual":
+                if source_type == "manual":
                     image_ref = app.get("image")
             if not image_ref:
                 platform.update_deployment_request_status(
                     rid, "FAILED", expected_status="CLAIMED", leader_generation=generation,
-                    error="no image reference resolved (provide imageRef; git build pipeline not configured)")
+                    error="no image reference resolved (provide imageRef or enable APP_BUILD_ENABLED with configured git source)")
                 out["failed"] += 1
                 continue
             if app.get("image") != image_ref:
