@@ -165,9 +165,32 @@ pub async fn run_dashboard_server() {
 
     let static_dir = PathBuf::from(&cfg.static_dir);
     let index = static_dir.join("index.html");
+    let static_dir_for_route = static_dir.clone();
     let app = Router::new()
         .merge(api)
         .merge(public_api)
+        .route("/_next/static/*path", axum::routing::any({
+            let static_dir = static_dir_for_route;
+            move |axum::extract::Path(path): axum::extract::Path<String>| async move {
+                let file = static_dir.join("_next/static").join(&path);
+                if file.exists() {
+                    let mime = if path.ends_with(".js") {
+                        "application/javascript"
+                    } else if path.ends_with(".css") {
+                        "text/css"
+                    } else {
+                        "application/octet-stream"
+                    };
+                    (
+                        axum::http::StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, mime)],
+                        axum::body::Body::from(std::fs::read(&file).unwrap_or_default()),
+                    ).into_response()
+                } else {
+                    (axum::http::StatusCode::NOT_FOUND, "Not Found").into_response()
+                }
+            }
+        }))
         .fallback_service(ServeDir::new(&static_dir).fallback(ServeFile::new(index)))
         .layer(SetResponseHeaderLayer::if_not_present(
             axum::http::header::CACHE_CONTROL,
