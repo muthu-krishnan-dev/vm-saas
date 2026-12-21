@@ -194,7 +194,7 @@ pub async fn run_dashboard_server() {
         .fallback_service(ServeDir::new(&static_dir).fallback(ServeFile::new(index)))
         .layer(SetResponseHeaderLayer::if_not_present(
             axum::http::header::CACHE_CONTROL,
-            HeaderValue::from_static("no-cache"),
+            HeaderValue::from_static("no-store, max-age=0"),
         ))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .with_state(state);
