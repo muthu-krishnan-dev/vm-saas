@@ -249,12 +249,14 @@ export default function DashboardShell({ children }: { children: ReactNode }) {
 
   const value = useMemo<DashboardContextValue>(() => ({
     username,
+    role,
+    can: (required: Role) => roleRank[role] >= roleRank[required],
     refreshKey,
     refresh,
     settings,
     setSetting,
     showToast,
-  }), [username, refreshKey, refresh, settings, setSetting, showToast]);
+  }), [username, role, refreshKey, refresh, settings, setSetting, showToast]);
 
   if (!authorized) {
     return (
