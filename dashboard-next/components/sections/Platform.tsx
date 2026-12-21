@@ -10,12 +10,14 @@ import {
   fetchPlatformData,
   saveGitSource,
   type PlatformApp,
+  saveSecretRef,
+  deleteSecretRef,
   type PlatformData,
 } from '@/lib/platform';
 
-type PlatformTab = 'requests' | 'domains' | 'routes' | 'sources' | 'webhooks' | 'audit';
+type PlatformTab = 'requests' | 'domains' | 'routes' | 'sources' | 'secrets' | 'webhooks' | 'audit';
 
-const EMPTY_DATA: PlatformData = { domains: [], requests: [], routes: [], sources: [], deliveries: [], audit: [] };
+const EMPTY_DATA: PlatformData = { domains: [], requests: [], routes: [], sources: [], deliveries: [], audit: [], secrets: [] };
 
 function statusClass(status?: string | null): string {
   const value = String(status || '').toUpperCase();
@@ -50,6 +52,7 @@ export default function Platform() {
     provider: 'github', repoUrl: '', branch: 'main', autoDeploy: false,
     deployKeyRef: '', webhookSecretRef: '',
   });
+  const [secretForm, setSecretForm] = useState({ name: '', provider: 'env', ref: '' });
 
   useEffect(() => {
     let active = true;
@@ -106,6 +109,7 @@ export default function Platform() {
     { id: 'domains', label: 'Domains', count: data.domains.length },
     { id: 'routes', label: 'Ingress routes', count: data.routes.length },
     { id: 'sources', label: 'Git sources', count: data.sources.length },
+    { id: 'secrets', label: 'Secrets', count: data.secrets.length },
     { id: 'webhooks', label: 'Webhooks', count: data.deliveries.length },
     { id: 'audit', label: 'Audit', count: data.audit.length },
   ];
@@ -201,6 +205,24 @@ export default function Platform() {
                   <div className="form-group"><label><input type="checkbox" checked={gitForm.autoDeploy} onChange={event => setGitForm({ ...gitForm, autoDeploy: event.target.checked })} /> Auto deploy</label></div>
                   <button className="btn btn-primary btn-sm" disabled={busy}>Save source</button>
                 </form>
+              </div>
+            </div>
+            <div className="card">
+              <div className="card-header">Secret reference</div>
+              <div className="card-body">
+                <form onSubmit={event => {
+                  event.preventDefault();
+                  void runAction('Secret ref saved', async () => {
+                    await saveSecretRef(appId, { name: secretForm.name.trim(), provider: secretForm.provider, ref: secretForm.ref.trim() });
+                    setSecretForm({ name: '', provider: 'env', ref: '' });
+                  });
+                }}>
+                  <div className="form-group"><label>Name</label><input value={secretForm.name} onChange={event => setSecretForm({ ...secretForm, name: event.target.value })} placeholder="API_TOKEN" required /></div>
+                  <div className="form-group"><label>Provider</label><select value={secretForm.provider} onChange={event => setSecretForm({ ...secretForm, provider: event.target.value })}><option value="env">env</option><option value="vault">vault</option><option value="file">file</option><option value="neon">neon</option><option value="sealed">sealed</option></select></div>
+                  <div className="form-group"><label>Reference</label><input value={secretForm.ref} onChange={event => setSecretForm({ ...secretForm, ref: event.target.value })} placeholder="env:MY_SECRET or vault:path#key" required /></div>
+                  <button className="btn btn-primary btn-sm" disabled={busy}>Save secret ref</button>
+                </form>
+                <div className="muted" style={{ marginTop: 8 }}>Values are not stored here; only references.</div>
               </div>
             </div>
           </div>
@@ -308,6 +330,29 @@ export default function Platform() {
                   </tbody>
                 </table>
                 {!data.sources.length ? <div className="empty-state">No git sources configured.</div> : null}
+              </div>
+            </div>
+          )}
+
+          {tab === 'secrets' && (
+            <div className="card">
+              <div className="card-header">Secret references</div>
+              <div className="card-body">
+                <table>
+                  <thead><tr><th>Name</th><th>Provider</th><th>Reference</th><th>Updated</th><th></th></tr></thead>
+                  <tbody>
+                    {data.secrets.map(item => (
+                      <tr key={item.secretId}>
+                        <td className="mono">{item.name}</td>
+                        <td>{item.provider}</td>
+                        <td className="mono">{item.ref}</td>
+                        <td className="muted">{formatTime(item.updatedAt || item.createdAt)}</td>
+                        <td><button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => { void runAction('Secret ref deleted', async () => { await deleteSecretRef(appId, item.name); }); }}>Delete</button></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {!data.secrets.length ? <div className="empty-state">No secret references.</div> : null}
               </div>
             </div>
           )}
