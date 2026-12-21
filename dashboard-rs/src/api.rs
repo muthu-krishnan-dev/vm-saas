@@ -1248,6 +1248,34 @@ fn row_json(row: &tokio_postgres::Row, cols: &[(&str,&str)]) -> serde_json::Valu
     serde_json::Value::Object(m)
 }
 
+pub async fn list_app_secret_refs(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.db.list_secret_refs(&id).await {
+        Ok(rows) => Json(json!({"secrets": rows.iter().map(|r| row_json(r, &[("secret_id","secretId"),("app_id","appId"),("name","name"),("provider","provider"),("ref","ref"),("created_at","createdAt"),("updated_at","updatedAt")])).collect::<Vec<_>>()})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn upsert_app_secret_ref(State(state): State<AppState>, Path(id): Path<String>, Json(payload): Json<serde_json::Value>) -> Response {
+    let name = payload.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let provider = payload.get("provider").and_then(|v| v.as_str()).unwrap_or("env");
+    let reference = payload.get("ref").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if name.is_empty() || reference.is_empty() { return (StatusCode::BAD_REQUEST, Json(json!({"error":"name and ref required"}))).into_response(); }
+    if !matches!(provider, "env" | "vault" | "file" | "neon" | "sealed") { return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid provider"}))).into_response(); }
+    if name.len() > 128 || reference.len() > 512 { return (StatusCode::BAD_REQUEST, Json(json!({"error":"name/ref too long"}))).into_response(); }
+    match state.db.upsert_secret_ref(&id, name, provider, reference).await {
+        Ok(row) => Json(row_json(&row, &[("secret_id","secretId"),("app_id","appId"),("name","name"),("provider","provider"),("ref","ref"),("created_at","createdAt"),("updated_at","updatedAt")])).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn delete_app_secret_ref(State(state): State<AppState>, Path((id, name)): Path<(String, String)>) -> Response {
+    match state.db.delete_secret_ref(&id, &name).await {
+        Ok(true) => Json(json!({"ok": true})).into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, Json(json!({"error":"secret ref not found"}))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
 pub async fn list_app_git_sources(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     match state.db.list_app_git_sources(&id).await {
         Ok(rows) => Json(json!({"sources": rows.iter().map(|r| row_json(r, &[("source_id","sourceId"),("app_id","appId"),("provider","provider"),("repo_url","repoUrl"),("branch","branch"),("commit_sha","commitSha"),("deploy_key_ref","deployKeyRef"),("webhook_secret_ref","webhookSecretRef"),("auto_deploy","autoDeploy"),("config","config"),("created_at","createdAt"),("updated_at","updatedAt")])).collect::<Vec<_>>()})).into_response(),

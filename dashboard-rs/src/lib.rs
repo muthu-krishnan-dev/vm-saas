@@ -65,6 +65,8 @@ pub async fn run_dashboard_server() {
         .route("/api/v1/applications/:id/events", get(api::application_events))
         .route("/api/v1/applications/:id/environments", get(api::list_app_environments).post(api::create_app_environment))
         .route("/api/v1/applications/:id/git-sources", get(api::list_app_git_sources).post(api::upsert_app_git_source))
+        .route("/api/v1/applications/:id/secret-refs", get(api::list_app_secret_refs).post(api::upsert_app_secret_ref))
+        .route("/api/v1/applications/:id/secret-refs/:name", axum::routing::delete(api::delete_app_secret_ref))
         .route("/api/v1/deployments", get(api::deployments))
         .route("/api/v1/deployment-requests", get(api::list_deployment_requests).post(api::create_deployment_request))
         .route("/api/v1/domains", get(api::list_app_domains).post(api::create_app_domain))

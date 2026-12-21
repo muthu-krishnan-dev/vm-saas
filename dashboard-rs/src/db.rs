@@ -792,6 +792,34 @@ impl Db {
         self.application_placements(app_id).await
     }
 
+    pub async fn list_secret_refs(&self, app_id: &str) -> Result<Vec<Row>, String> {
+        let app_uuid = uuid::Uuid::parse_str(app_id).map_err(|e| format!("invalid app_id: {e}"))?;
+        let client = self.registry().await?;
+        let sql = format!(
+            "SELECT secret_id, app_id, name, provider, ref, created_at, updated_at FROM {}.application_secret_refs WHERE app_id=$1 ORDER BY name",
+            self.registry_schema
+        );
+        client.query(&sql, &[&app_uuid]).await.map_err(db_err)
+    }
+
+    pub async fn upsert_secret_ref(&self, app_id: &str, name: &str, provider: &str, reference: &str) -> Result<Row, String> {
+        let app_uuid = uuid::Uuid::parse_str(app_id).map_err(|e| format!("invalid app_id: {e}"))?;
+        let client = self.registry().await?;
+        let sql = format!(
+            "INSERT INTO {}.application_secret_refs (secret_id, app_id, name, provider, ref) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (app_id, name) DO UPDATE SET provider=EXCLUDED.provider, ref=EXCLUDED.ref, updated_at=now() RETURNING secret_id, app_id, name, provider, ref, created_at, updated_at",
+            self.registry_schema
+        );
+        client.query_one(&sql, &[&uuid::Uuid::new_v4(), &app_uuid, &name, &provider, &reference]).await.map_err(db_err)
+    }
+
+    pub async fn delete_secret_ref(&self, app_id: &str, name: &str) -> Result<bool, String> {
+        let app_uuid = uuid::Uuid::parse_str(app_id).map_err(|e| format!("invalid app_id: {e}"))?;
+        let client = self.registry().await?;
+        let sql = format!("DELETE FROM {}.application_secret_refs WHERE app_id=$1 AND name=$2", self.registry_schema);
+        let n = client.execute(&sql, &[&app_uuid, &name]).await.map_err(db_err)?;
+        Ok(n > 0)
+    }
+
     pub async fn list_app_git_sources(&self, app_id: &str) -> Result<Vec<Row>, String> {
         let app_uuid = uuid::Uuid::parse_str(app_id).map_err(|e| format!("invalid app_id: {e}"))?;
         let client = self.registry().await?;
