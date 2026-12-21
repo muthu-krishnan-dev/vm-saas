@@ -177,6 +177,15 @@ class PlatformStore:
         self.conn.commit()
         return rows
 
+    def get_preferred_git_source(self, app_id: str) -> dict | None:
+        rows = self.list_git_sources(app_id)
+        if not rows:
+            return None
+        for row in rows:
+            if row.get("auto_deploy"):
+                return row
+        return rows[0]
+
     # --- domains ---
     def create_domain(self, app_id: str, hostname: str, environment_name: str = "default", target_port: int = 80,
                       tls_enabled: bool = True, config: dict | None = None) -> dict:

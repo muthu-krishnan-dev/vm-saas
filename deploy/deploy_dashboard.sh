@@ -117,6 +117,8 @@ deploy_vm() {
     run "cp -r $DASHBOARD_NEXT_OUT/. $DEPLOY_ROOT/dashboard/next-dist/"
     for s in $SCRIPTS; do run "cp $ROOT/scripts/$s $DEPLOY_ROOT/scripts/"; done
     for s in $SCRIPTS; do run "chmod +x $DEPLOY_ROOT/scripts/$s"; done
+    run "mkdir -p $DEPLOY_ROOT/playbooks"
+    cp $ROOT/playbooks/*.yml $DEPLOY_ROOT/playbooks/
     run "mkdir -p $DEPLOY_ROOT/dashboard-rs/target/release"
     if [[ -f "$ROOT/dashboard-rs/target/release/fleet-dashboard" ]]; then
       run "cp $ROOT/dashboard-rs/target/release/fleet-dashboard $DEPLOY_ROOT/dashboard-rs/target/release/"
@@ -139,12 +141,16 @@ deploy_vm() {
       run "$ssh_cmd 'chmod +x $DEPLOY_ROOT/scripts/$s'"
     done
 
-    # Copy Rust dashboard binary (preferred runtime)
+    # Copy Rust dashboard binary (preferred runtime) - safe replace (scp to temp, then mv)
     run "$ssh_cmd 'mkdir -p $DEPLOY_ROOT/dashboard-rs/target/release'"
     if [[ -f "$ROOT/dashboard-rs/target/release/fleet-dashboard" ]]; then
-      run "$scp_cmd $ROOT/dashboard-rs/target/release/fleet-dashboard $user@$host:$DEPLOY_ROOT/dashboard-rs/target/release/"
-      run "$ssh_cmd 'chmod +x $DEPLOY_ROOT/dashboard-rs/target/release/fleet-dashboard'"
+      run "$scp_cmd $ROOT/dashboard-rs/target/release/fleet-dashboard $user@$host:$DEPLOY_ROOT/dashboard-rs/target/release/fleet-dashboard.new"
+      run "$ssh_cmd 'mv -f $DEPLOY_ROOT/dashboard-rs/target/release/fleet-dashboard.new $DEPLOY_ROOT/dashboard-rs/target/release/fleet-dashboard && chmod +x $DEPLOY_ROOT/dashboard-rs/target/release/fleet-dashboard'"
     fi
+
+    # Copy orchestration playbooks (consumed by the coordinator executor)
+    run "$ssh_cmd 'mkdir -p $DEPLOY_ROOT/playbooks'"
+    run "$scp_cmd $ROOT/playbooks/*.yml $user@$host:$DEPLOY_ROOT/playbooks/"
 
     # Copy secrets (neon envs + SSH key + known_hosts)
     for secret in neon-registry.env neon-monitoring.env neon-lease.env; do

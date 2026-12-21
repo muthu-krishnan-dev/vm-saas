@@ -92,12 +92,13 @@
     - name: Build base Docker arguments
       ansible.builtin.set_fact:
         base_args:
+          - docker
           - run
           - --detach
           - --name
           - "{{ orchestration.container_name }}"
           - --restart
-          - "{{ orchestration.spec.restartPolicy }}"
+          - "{{ {'Always':'always','UnlessStopped':'unless-stopped','OnFailure':'on-failure','No':'no'}.get(orchestration.spec.restartPolicy, orchestration.spec.restartPolicy | lower) }}"
 
     - name: Build label arguments
       ansible.builtin.set_fact:
@@ -142,11 +143,11 @@
 
     - name: Build resource arguments
       ansible.builtin.set_fact:
-        resource_args: "{{ ['--cpus', orchestration.spec.resources.cpuCores | string, '--memory', (orchestration.spec.resources.memoryMb | int | string) + 'm'] }}"
+        resource_args: "{{ (['--cpus', orchestration.spec.resources.cpuCores | string] if orchestration.spec.resources.cpuCores | default(0) | float > 0 else []) + (['--memory', (orchestration.spec.resources.memoryMb | int | string) + 'm'] if orchestration.spec.resources.memoryMb | default(0) | float > 0 else []) + (['--cpus', orchestration.spec.resources.cpuLimit | string] if orchestration.spec.resources.cpuLimit | default(0) | float > 0 else []) + (['--memory', (orchestration.spec.resources.memoryLimit | int | string) + 'm'] if orchestration.spec.resources.memoryLimit | default(0) | float > 0 else []) }}"
 
     - name: Build health-check arguments
       ansible.builtin.set_fact:
-        health_args: "{{ ['--health-cmd', orchestration.spec.healthCheck.test | to_json, '--health-interval', (orchestration.spec.healthCheck.intervalSeconds | int | string) + 's', '--health-timeout', (orchestration.spec.healthCheck.timeoutSeconds | int | string) + 's', '--health-retries', orchestration.spec.healthCheck.retries | string, '--health-start-period', (orchestration.spec.healthCheck.startPeriodSeconds | int | string) + 's'] }}"
+        health_args: "{{ ['--health-cmd', (orchestration.spec.healthCheck.test if orchestration.spec.healthCheck.test is string else (orchestration.spec.healthCheck.test | join(' '))), '--health-interval', (orchestration.spec.healthCheck.intervalSeconds | int | string) + 's', '--health-timeout', (orchestration.spec.healthCheck.timeoutSeconds | int | string) + 's', '--health-retries', orchestration.spec.healthCheck.retries | string, '--health-start-period', (orchestration.spec.healthCheck.startPeriodSeconds | int | string) + 's'] }}"
       when: orchestration.spec.healthCheck.enabled | default(false)
 
     - name: Set empty health-check arguments

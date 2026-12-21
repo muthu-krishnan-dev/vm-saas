@@ -27,9 +27,18 @@ interface Settings {
 }
 
 type SettingKey = keyof Settings;
+type Role = 'viewer' | 'operator' | 'admin';
+
+const roleRank: Record<Role, number> = { viewer: 0, operator: 1, admin: 2 };
+
+function normalizeRole(value: unknown): Role {
+  return value === 'admin' || value === 'operator' || value === 'viewer' ? value : 'viewer';
+}
 
 interface DashboardContextValue {
   username: string;
+  role: Role;
+  can: (required: Role) => boolean;
   refreshKey: number;
   refresh: () => void;
   settings: Settings;
@@ -104,6 +113,7 @@ export default function DashboardShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const currentPath = pathname?.endsWith('/') ? pathname : `${pathname}/`;
   const [username, setUsername] = useState('dashboard');
+  const [role, setRole] = useState<Role>('viewer');
   const [authorized, setAuthorized] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -140,10 +150,18 @@ export default function DashboardShell({ children }: { children: ReactNode }) {
     setSettings(next);
     applyTheme(next.theme);
     setUsername(sessionStorage.getItem('dashUser') || 'dashboard');
+    setRole(normalizeRole(sessionStorage.getItem('dashRole')));
 
-    apiFetch<{ authenticated?: boolean }>('/api/auth/status')
+    apiFetch<{ authenticated?: boolean; username?: string; role?: string }>('/api/auth/status')
       .then(status => {
         if (!status.authenticated) throw new Error('unauthorized');
+        if (status.username) {
+          setUsername(status.username);
+          sessionStorage.setItem('dashUser', status.username);
+        }
+        const nextRole = normalizeRole(status.role);
+        setRole(nextRole);
+        sessionStorage.setItem('dashRole', nextRole);
         setAuthorized(true);
       })
       .catch(() => redirectToLogin());
