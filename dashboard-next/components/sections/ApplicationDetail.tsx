@@ -85,6 +85,10 @@ export default function ApplicationDetail() {
   const [tab, setTab] = useState<'overview' | 'containers' | 'logs' | 'deployments' | 'resources' | 'configuration' | 'events'>('overview');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [logs, setLogs] = useState<string>('');
+  const [logsLoading, setLogsLoading] = useState(false);
+  const [logsError, setLogsError] = useState<string | null>(null);
+  const [selectedReplica, setSelectedReplica] = useState<number>(0);
 
   const app = appData;
   const placements: Placement[] = useMemo(() => {
@@ -103,6 +107,23 @@ export default function ApplicationDetail() {
       })
       .catch(() => {});
   }, [appId]);
+
+  useEffect(() => {
+    if (tab !== 'logs' || !appId) return;
+    setLogsLoading(true);
+    setLogsError(null);
+    apiFetch<{ logs: string; error?: string | null }>(
+      `/api/v1/applications/${encodeURIComponent(appId)}/logs?replica=${selectedReplica}&tail=200`
+    )
+      .then((res: any) => {
+        setLogs(res?.logs || '');
+        setLogsError(res?.error || null);
+      })
+      .catch((err: any) => {
+        setLogsError(err instanceof Error ? err.message : 'Failed to fetch logs');
+      })
+      .finally(() => setLogsLoading(false));
+  }, [appId, tab, selectedReplica]);
 
   const handleAction = async (action: 'deploy' | 'stop' | 'restart' | 'remove') => {
     setSubmitting(true);
@@ -248,9 +269,46 @@ export default function ApplicationDetail() {
 
       {tab === 'logs' && (
         <div className="card">
-          <div className="card-header">Container Logs</div>
+          <div className="card-header">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+              <span>Container Logs</span>
+              <select
+                value={selectedReplica}
+                onChange={e => setSelectedReplica(Number(e.target.value))}
+                style={{ fontSize: 12, padding: '4px 8px' }}
+              >
+                {[0, 1, 2, 3].map(i => (
+                  <option key={i} value={i}>Replica {i}</option>
+                ))}
+              </select>
+              <button
+                className="btn btn-ghost btn-sm"
+                onClick={() => {
+                  setLogsLoading(true);
+                  setLogsError(null);
+                  apiFetch<{ logs: string; error?: string | null }>(
+                    `/api/v1/applications/${encodeURIComponent(appId)}/logs?replica=${selectedReplica}&tail=200`
+                  )
+                    .then((res: any) => {
+                      setLogs(res?.logs || '');
+                      setLogsError(res?.error || null);
+                    })
+                    .catch((err: any) => {
+                      setLogsError(err instanceof Error ? err.message : 'Failed to fetch logs');
+                    })
+                    .finally(() => setLogsLoading(false));
+                }}
+              >
+                Refresh
+              </button>
+            </div>
+          </div>
           <div className="card-body">
-            <div className="empty-state">Log streaming not yet implemented. Check worker logs directly.</div>
+            {logsLoading && <div className="loading"><div className="spinner" />Loading logs…</div>}
+            {logsError && <div className="error-panel">{logsError}</div>}
+            {!logsLoading && !logsError && (
+              <pre className="log-pre">{logs || '(no logs available)'}</pre>
+            )}
           </div>
         </div>
       )}

@@ -21,7 +21,7 @@ interface FormData {
   env: Array<{ key: string; value: string; isSecret: boolean }>;
   volumes: Array<{ name: string; mountPath: string; readOnly: boolean }>;
   restartPolicy: string;
-  healthCheck: { type: string; path: string; port: number; interval: number; timeout: number; retries: number };
+  healthCheck: { enabled: boolean; test: string; intervalSeconds: number; timeoutSeconds: number; retries: number; startPeriodSeconds: number };
   cpuRequest: number;
   cpuLimit: number;
   memoryRequest: number;
@@ -45,8 +45,8 @@ const defaultForm: FormData = {
   env: [],
   volumes: [],
   restartPolicy: 'Always',
-  healthCheck: { type: 'HTTP', path: '/healthz', port: 80, interval: 30, timeout: 5, retries: 3 },
-  cpuRequest: 0,
+  healthCheck: { enabled: true, test: 'curl -fsS http://localhost:80/ || exit 1', intervalSeconds: 30, timeoutSeconds: 5, retries: 3, startPeriodSeconds: 10 },
+  cpuRequest: 0.5,
   cpuLimit: 0,
   memoryRequest: 0,
   memoryLimit: 0,
@@ -73,15 +73,15 @@ export default function ApplicationWizard() {
     const spec: any = {
       image: imageFull,
       ports: form.ports,
-      environment: form.env.reduce((acc, e) => ({ ...acc, [e.key]: e.isSecret ? `{{secret:${e.value}}}` : e.value }), {}),
-      secretRefs: form.env.filter(e => e.isSecret).reduce((acc, e) => ({ ...acc, [e.key]: e.value }), {}),
+      environment: form.env.filter(e => !e.isSecret).reduce((acc, e) => ({ ...acc, [e.key]: e.value }), {}),
+      secretRefs: form.env.filter(e => e.isSecret).reduce((acc, e) => ({ ...acc, [e.key]: `env:${e.key}` }), {}),
       volumes: form.volumes,
       restartPolicy: form.restartPolicy,
       healthCheck: form.healthCheck,
       resources: {
-        cpuRequest: form.cpuRequest,
+        cpuCores: form.cpuRequest,
+        memoryMb: form.memoryRequest,
         cpuLimit: form.cpuLimit,
-        memoryRequest: form.memoryRequest,
         memoryLimit: form.memoryLimit,
       },
       placement: form.placement,
@@ -297,6 +297,23 @@ export default function ApplicationWizard() {
                 <option value="No">No</option>
               </select>
 
+              <div style={{ marginTop: 24 }}><h4 style={{ fontSize: 14, color: 'var(--text-secondary)', marginBottom: 8 }}>Health check (Docker)</h4></div>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
+                <input type="checkbox" checked={form.healthCheck.enabled} onChange={e => setForm({ ...form, healthCheck: { ...form.healthCheck, enabled: e.target.checked } })} />
+                <span style={{ fontSize: 13 }}>Enable health check</span>
+              </label>
+              <div className="form-group">
+                <label>Test command</label>
+                <input type="text" value={form.healthCheck.test} onChange={e => setForm({ ...form, healthCheck: { ...form.healthCheck, test: e.target.value } })} placeholder="e.g. curl -fsS http://localhost:80/ || exit 1" disabled={!form.healthCheck.enabled} />
+                <small className="muted">Command run inside the container to judge health</small>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 12 }}>
+                <div className="form-group"><label>Interval (s)</label><input type="number" value={form.healthCheck.intervalSeconds} onChange={e => setForm({ ...form, healthCheck: { ...form.healthCheck, intervalSeconds: Number(e.target.value) || 0 } })} min="1" disabled={!form.healthCheck.enabled} /></div>
+                <div className="form-group"><label>Timeout (s)</label><input type="number" value={form.healthCheck.timeoutSeconds} onChange={e => setForm({ ...form, healthCheck: { ...form.healthCheck, timeoutSeconds: Number(e.target.value) || 0 } })} min="1" disabled={!form.healthCheck.enabled} /></div>
+                <div className="form-group"><label>Retries</label><input type="number" value={form.healthCheck.retries} onChange={e => setForm({ ...form, healthCheck: { ...form.healthCheck, retries: Number(e.target.value) || 0 } })} min="1" disabled={!form.healthCheck.enabled} /></div>
+                <div className="form-group"><label>Start period (s)</label><input type="number" value={form.healthCheck.startPeriodSeconds} onChange={e => setForm({ ...form, healthCheck: { ...form.healthCheck, startPeriodSeconds: Number(e.target.value) || 0 } })} min="0" disabled={!form.healthCheck.enabled} /></div>
+              </div>
+
               <div className="form-actions">
                 <button type="button" className="btn btn-ghost btn-sm" onClick={prev}>Back</button>
                 <button type="button" className="btn btn-primary btn-sm" onClick={() => setStep(4)}>Next</button>
@@ -373,6 +390,7 @@ export default function ApplicationWizard() {
               <div className="kv"><span className="kicker">Replicas</span><span className="v">{form.replicas}</span></div>
               <div className="kv"><span className="kicker">Placement</span><span className="v">{form.placement}</span></div>
               <div className="kv"><span className="kicker">Restart policy</span><span className="v">{form.restartPolicy}</span></div>
+              <div className="kv"><span className="kicker">Health check</span><span className="v">{form.healthCheck.enabled ? `enabled (${form.healthCheck.intervalSeconds}s interval, ${form.healthCheck.retries} retries)` : 'disabled'}</span></div>
               <div className="kv"><span className="kicker">Ports</span><span className="v">{form.ports.map(p => `${p.hostPort}:${p.containerPort}/${p.protocol}`).join(', ') || 'none'}</span></div>
               <div className="kv"><span className="kicker">Env vars</span><span className="v">{form.env.length}</span></div>
 

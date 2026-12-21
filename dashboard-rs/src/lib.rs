@@ -130,6 +130,7 @@ pub async fn run_dashboard_server() {
         .route("/api/v1/applications/:id", get(api::application_by_id).delete(api::delete_application))
         .route("/api/v1/applications/:id/operations", get(api::application_operations))
         .route("/api/v1/applications/:id/observations", get(api::application_observations_api))
+        .route("/api/v1/applications/:id/logs", get(api::container_logs))
         .route("/api/v1/applications/:id/reconciliations", get(api::application_reconciliations))
         .route("/api/v1/applications/:id/events", get(api::application_events))
         .route("/api/v1/applications/:id/environments", get(api::list_app_environments).post(api::create_app_environment))

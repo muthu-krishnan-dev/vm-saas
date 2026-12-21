@@ -417,6 +417,93 @@ pub async fn application_observations_api(State(state): State<AppState>, Path(id
     }
 }
 
+pub async fn container_logs(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String,String>>,
+) -> Response {
+    if id.is_empty() || id.contains('/') {
+        return (StatusCode::NOT_FOUND, Json(json!({"error":"not found"}))).into_response();
+    }
+    let replica: u32 = q.get("replica").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let tail: u64 = q.get("tail").and_then(|v| v.parse().ok()).unwrap_or(100);
+
+    let app_row = match state.db.application_by_id(&id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error":"application not found"}))).into_response(),
+        Err(_) => return db_unavailable(),
+    };
+    let app_uuid: uuid::Uuid = match app_row.try_get::<_, uuid::Uuid>("app_id") {
+        Ok(u) => u,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"invalid application id"}))).into_response(),
+    };
+
+    let placements = match state.db.application_placements(&id).await {
+        Ok(rows) => rows,
+        Err(_) => return db_unavailable(),
+    };
+    let placement = placements.iter().find(|r| {
+        r.try_get::<_, i32>("replica_index").unwrap_or(0) == replica as i32
+    });
+    let Some(placement_row) = placement else {
+        return (StatusCode::NOT_FOUND, Json(json!({"error":"no placement for replica"}))).into_response();
+    };
+    let node_id: String = match placement_row.try_get::<_, String>("node_id") {
+        Ok(n) => n,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"invalid node id"}))).into_response(),
+    };
+
+    let node_row = match state.db.node_by_id(&node_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error":"node not found"}))).into_response(),
+        Err(_) => return db_unavailable(),
+    };
+    let ssh_host = node_row.tailscale_name.as_deref()
+        .or(node_row.public_host.as_deref())
+        .unwrap_or(&node_id);
+    let ssh_user = "root";
+    let ssh_key = std::env::var("INFRA_SSH_KEY").unwrap_or_else(|_| "./secrets/ssh/automation_ed25519".to_string());
+    let container_name = format!("infra-{}-r{}", app_uuid.to_string().to_lowercase(), replica);
+
+    let output = std::process::Command::new("ssh")
+        .args([
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=10",
+            "-i", &ssh_key,
+            "-l", ssh_user,
+            ssh_host,
+            &format!("docker logs --tail {} {}", tail, container_name),
+        ])
+        .output();
+
+    match output {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            if out.status.success() {
+                Json(json!({
+                    "appId": id,
+                    "replicaIndex": replica,
+                    "nodeId": node_id,
+                    "containerName": container_name,
+                    "logs": stdout,
+                    "error": if stderr.is_empty() { None } else { Some(stderr) },
+                })).into_response()
+            } else {
+                Json(json!({
+                    "appId": id,
+                    "replicaIndex": replica,
+                    "nodeId": node_id,
+                    "containerName": container_name,
+                    "logs": stdout,
+                    "error": Some(if !stderr.is_empty() { stderr } else { format!("ssh exit code {}", out.status.code().unwrap_or(-1)) }),
+                })).into_response()
+            }
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("ssh failed: {e}")}))).into_response(),
+    }
+}
+
 pub async fn application_reconciliations(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<HashMap<String,String>>) -> Response {
     if id.is_empty() || id.contains('/') {
         return (StatusCode::NOT_FOUND, Json(json!({"error":"not found"}))).into_response();
@@ -592,12 +679,9 @@ pub async fn create_application(
 
     let app_id = Uuid::new_v4();
     let config_hash = if config_hash.is_empty() {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let mut hasher = DefaultHasher::new();
-        image.hash(&mut hasher);
-        spec.hash(&mut hasher);
-        format!("{:x}", hasher.finish())
+        use sha2::{Digest, Sha256};
+        let canonical = serde_json::to_string(&json!({"image": image, "spec": spec})).unwrap_or_default();
+        format!("{:x}", Sha256::digest(canonical.as_bytes()))
     } else {
         config_hash.to_string()
     };

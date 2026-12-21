@@ -259,6 +259,20 @@ select:focus, input:focus { outline: none; border-color: var(--accent); box-shad
 .shortcut-grid div { display: flex; align-items: center; gap: 12px; font-size: 13px; color: var(--text-secondary); }
 kbd { padding: 3px 7px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg); font-family: var(--font-mono, 'JetBrains Mono', monospace); font-size: 11px; color: var(--text); }
 
+.log-pre {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px;
+  font-family: var(--font-mono, 'JetBrains Mono', monospace);
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow-x: auto;
+  max-height: 400px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+}
+
 @media (max-width: 720px) {
   .dashboard-main { padding: 16px; }
   .section-header { align-items: flex-start; flex-direction: column; }
