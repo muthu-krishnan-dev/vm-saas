@@ -87,6 +87,7 @@ const sections = [
   { id: 'overview', label: 'Overview', icon: '📊' },
   { id: 'applications', label: 'Applications', icon: '📦' },
   { id: 'deployments', label: 'Deployments', icon: '🚀' },
+  { id: 'platform', label: 'Platform', icon: '🧩' },
   { id: 'events', label: 'Events', icon: '📋' },
   { id: 'images', label: 'Images', icon: '🐳' },
   { id: 'volumes', label: 'Volumes', icon: '💾' },
