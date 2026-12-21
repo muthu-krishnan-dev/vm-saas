@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { useDashboard, useDashboardData } from '@/components/DashboardShell';
+import { useRouter } from 'next/navigation';
 import { apiFetch } from '@/lib/api';
 import { formatTime, relativeTime, healthClass } from '@/lib/format';
 
@@ -29,6 +30,7 @@ interface ApplicationsData {
 export default function Applications() {
   const { data, error, loading, reload } = useDashboardData<ApplicationsData>('/api/v1/applications');
   const { settings } = useDashboard();
+  const router = useRouter();
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [sortBy, setSortBy] = useState<'name' | 'status' | 'image' | 'updated'>('name');
@@ -104,7 +106,7 @@ export default function Applications() {
         <div className="card empty-state">
           {query || statusFilter !== 'all' ? 'No applications match this filter' : 'No applications deployed yet'}
           <div style={{ marginTop: 16 }}>
-            <button className="btn btn-primary btn-sm" onClick={() => { window.location.href = '/applications/new/'; }}>
+            <button className="btn btn-primary btn-sm" onClick={() => { router.push('/applications/new/'); }}>
               Create your first application
             </button>
           </div>
@@ -151,10 +153,10 @@ export default function Applications() {
                   </td>
                   <td>
                     <div className="segmented" style={{ gap: 4 }}>
-                      <button className="btn btn-ghost btn-sm" onClick={() => { window.location.href = `/applications/${app.appId}/`; }}>
+                      <button className="btn btn-ghost btn-sm" onClick={() => { router.push(`/applications/${app.appId}/`); }}>
                         Details
                       </button>
-                      <button className="btn btn-ghost btn-sm" onClick={() => { window.location.href = `/applications/${app.appId}/preview/`; }}>
+                      <button className="btn btn-ghost btn-sm" onClick={() => { router.push(`/applications/${app.appId}/`); }}>
                         Preview
                       </button>
                     </div>
