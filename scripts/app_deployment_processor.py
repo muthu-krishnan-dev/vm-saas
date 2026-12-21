@@ -45,10 +45,61 @@ def pick_node(registry_conn, app_id: str) -> str | None:
     return str(row[0]) if row else None
 
 
+OP_STATUS_TO_REQUEST = {
+    "PENDING": "DEPLOYING",
+    "CLAIMED": "DEPLOYING",
+    "RUNNING": "DEPLOYING",
+    "SUCCEEDED": "SUCCESS",
+    "FAILED": "FAILED",
+    "CANCELLED": "CANCELLED",
+    "ROLLED_BACK": "ROLLED_BACK",
+}
+
+
+def sync_request_statuses(control_conn, worker_id: str, generation: int) -> dict:
+    platform = PlatformStore(control_conn)
+    ops = OrchestrationStore(control_conn)
+    with control_conn.cursor() as cur:
+        cur.execute(
+            f"""SELECT request_id, payload FROM {platform.cs}.deployment_requests
+                WHERE status IN ('BUILDING','DEPLOYING','STARTING','HEALTH_CHECKING','CLAIMED')
+                ORDER BY updated_at ASC LIMIT 50"""
+        )
+        rows = [dict(zip([d[0] for d in cur.description], r)) for r in cur.fetchall()]
+    out = {"checked": len(rows), "updated": 0}
+    for row in rows:
+        payload = row.get("payload") or {}
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except Exception:
+                payload = {}
+        op_id = payload.get("operationId")
+        if not op_id:
+            continue
+        op = ops.get_operation(str(op_id))
+        if not op:
+            continue
+        mapped = OP_STATUS_TO_REQUEST.get(str(op.get("status") or "").upper())
+        if not mapped:
+            continue
+        try:
+            platform.update_deployment_request_status(
+                str(row["request_id"]), mapped,
+                leader_generation=generation,
+                error=(op.get("result") or {}).get("error") if mapped == "FAILED" else None,
+            )
+            out["updated"] += 1
+        except PlatformError:
+            pass
+    return out
+
+
 def process_once(control_conn, registry_conn, worker_id: str, generation: int) -> dict:
     platform = PlatformStore(control_conn)
     ops = OrchestrationStore(control_conn)
     reg = ApplicationRegistry(registry_conn)
+    sync = sync_request_statuses(control_conn, worker_id, generation)
     with control_conn.cursor() as cur:
         cur.execute(
             f"""SELECT request_id, app_id, environment_name, source_ref, commit_sha, image_ref, payload
@@ -56,7 +107,7 @@ def process_once(control_conn, registry_conn, worker_id: str, generation: int) -
                 ORDER BY created_at ASC LIMIT 20 FOR UPDATE SKIP LOCKED"""
         )
         requests = [dict(zip([d[0] for d in cur.description], r)) for r in cur.fetchall()]
-    out = {"considered": len(requests), "created": 0, "failed": 0, "skipped": 0}
+    out = {"considered": len(requests), "created": 0, "failed": 0, "skipped": 0, "synced": sync.get("updated", 0)}
     for req in requests:
         rid = str(req["request_id"])
         app_id = str(req["app_id"])
@@ -107,6 +158,9 @@ def process_once(control_conn, registry_conn, worker_id: str, generation: int) -
                 out["failed"] += 1
                 continue
             platform.update_deployment_request_status(rid, "BUILDING", expected_status="CLAIMED", leader_generation=generation)
+            with control_conn.cursor() as cur:
+                cur.execute(f"UPDATE {platform.cs}.deployment_requests SET payload = payload || %s::jsonb, updated_at=now() WHERE request_id=%s",
+                            (json.dumps({"operationId": str(op.get("operationId") or operation_id), "nodeId": node_id}), str(rid)))
             out["created"] += 1
         except PlatformError as exc:
             out["skipped"] += 1
