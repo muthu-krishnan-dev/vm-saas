@@ -50,6 +50,7 @@ export default function LoginForm() {
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'Login failed');
       sessionStorage.setItem('dashUser', data.username || username);
+      if (data.token) sessionStorage.setItem('dashToken', data.token);
       router.replace(destination());
       router.refresh();
     } catch (err) {

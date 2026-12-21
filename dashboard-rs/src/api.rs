@@ -29,7 +29,12 @@ pub async fn login(State(state): State<AppState>, headers: HeaderMap, Json(paylo
     let password = payload.password.unwrap_or_default();
     if let Some(identity) = state.auth.authenticate(&username, &password) {
         let session_id = state.auth.create_session(&identity.username, &identity.role);
-        let mut response = Json(json!({"ok": true, "username": identity.username, "role": identity.role})).into_response();
+        let mut response = Json(json!({
+            "ok": true,
+            "username": identity.username,
+            "role": identity.role,
+            "token": state.auth.dashboard_token
+        })).into_response();
         response.headers_mut().insert(axum::http::header::SET_COOKIE, auth::session_cookie_header(&headers, Some(&session_id)).parse().unwrap());
         return response;
     }
