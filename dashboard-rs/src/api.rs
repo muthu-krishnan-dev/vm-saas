@@ -9,7 +9,19 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::{auth, models::{LoginRequest, NodeRow, NodeView}, util::{clamp_limit, iso, now, parse_offset}, AppState};
+use crate::{auth, cloudflare, models::{LoginRequest, NodeRow, NodeView}, util::{clamp_limit, iso, now, parse_offset}, AppState};
+
+const DOMAIN_FIELDS: &[(&str, &str)] = &[
+    ("domain_id","domainId"),("app_id","appId"),("environment_name","environmentName"),
+    ("hostname","hostname"),("path_prefix","pathPrefix"),("target_port","targetPort"),
+    ("tls_enabled","tlsEnabled"),("tls_mode","tlsMode"),("status","status"),
+    ("dns_record_id","dnsRecordId"),("last_error","lastError"),("config","config"),
+    ("enabled","enabled"),("created_at","createdAt"),("updated_at","updatedAt"),
+    ("domain_type","domainType"),("cloudflare_zone_id","cloudflareZoneId"),
+    ("cloudflare_record_id","cloudflareRecordId"),("proxied","proxied"),
+    ("dns_status","dnsStatus"),("verification_status","verificationStatus"),
+    ("certificate_status","certificateStatus"),("last_checked_at","lastCheckedAt"),
+];
 
 pub async fn healthz() -> impl IntoResponse { Json(json!({"ok": true})) }
 
@@ -1484,27 +1496,227 @@ pub async fn create_app_environment(State(state): State<AppState>, Extension(ide
 pub async fn list_app_domains(State(state): State<AppState>, Query(q): Query<HashMap<String,String>>) -> Response {
     let app_id = q.get("appId").map(|s| s.as_str());
     match state.db.list_app_domains(app_id).await {
-        Ok(rows) => Json(json!({"domains": rows.iter().map(|r| row_json(r, &[("domain_id","domainId"),("app_id","appId"),("environment_name","environmentName"),("hostname","hostname"),("path_prefix","pathPrefix"),("target_port","targetPort"),("tls_enabled","tlsEnabled"),("tls_mode","tlsMode"),("status","status"),("dns_record_id","dnsRecordId"),("last_error","lastError"),("config","config"),("enabled","enabled"),("created_at","createdAt"),("updated_at","updatedAt")])).collect::<Vec<_>>()})).into_response(),
+        Ok(rows) => Json(json!({"domains": rows.iter().map(|r| row_json(r, DOMAIN_FIELDS)).collect::<Vec<_>>()})).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
     }
+}
+
+fn valid_hostname(h: &str) -> bool {
+    if h.is_empty() || h.len() > 253 || h.ends_with('.') { return false; }
+    if !h.chars().all(|c| c.is_ascii_alphanumeric() || c=='.' || c=='-') { return false; }
+    h.split('.').all(|label| !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-'))
 }
 
 pub async fn create_app_domain(State(state): State<AppState>, Extension(identity): Extension<auth::Identity>, Json(payload): Json<serde_json::Value>) -> Response {
     let actor = actor_name(&identity);
     let app_id = payload.get("appId").and_then(|v| v.as_str()).unwrap_or("");
     let env = payload.get("environmentName").and_then(|v| v.as_str()).unwrap_or("default");
-    let hostname = payload.get("hostname").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase();
+    let hostname = payload.get("hostname").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase().trim_end_matches('.').to_string();
     let path_prefix = payload.get("pathPrefix").and_then(|v| v.as_str()).unwrap_or("/");
     let target_port = payload.get("targetPort").and_then(|v| v.as_i64()).unwrap_or(80) as i32;
     let tls_mode = payload.get("tlsMode").and_then(|v| v.as_str()).unwrap_or("managed");
+    let domain_type = payload.get("domainType").and_then(|v| v.as_str()).unwrap_or("custom");
+    let zone_id = payload.get("cloudflareZoneId").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty());
+    let proxied = payload.get("proxied").and_then(|v| v.as_bool()).unwrap_or(true);
     if app_id.is_empty() || hostname.is_empty() { return (StatusCode::BAD_REQUEST, Json(json!({"error":"appId and hostname required"}))).into_response(); }
-    if !hostname.chars().all(|c| c.is_ascii_alphanumeric() || c=='.' || c=='-') { return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid hostname"}))).into_response(); }
-    match state.db.create_app_domain(app_id, env, &hostname, path_prefix, target_port, tls_mode).await {
-        Ok(row) => {
-            // also upsert desired ingress route (target host resolved later by leader)
-            let _ = state.db.upsert_ingress_route(app_id, env, &hostname, path_prefix, None, target_port, None, true, "api").await;
-            let _ = state.db.record_event(app_id, None, "domain_saved", &json!({"hostname": hostname, "environmentName": env}), Some(actor), None).await;
-            Json(row_json(&row, &[("domain_id","domainId"),("app_id","appId"),("environment_name","environmentName"),("hostname","hostname"),("path_prefix","pathPrefix"),("target_port","targetPort"),("tls_enabled","tlsEnabled"),("tls_mode","tlsMode"),("status","status"),("dns_record_id","dnsRecordId"),("last_error","lastError"),("config","config"),("enabled","enabled"),("created_at","createdAt"),("updated_at","updatedAt")])).into_response()
+    if !valid_hostname(&hostname) { return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid hostname"}))).into_response(); }
+    if domain_type != "custom" && domain_type != "generated" { return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid domainType"}))).into_response(); }
+    let row = match state.db.create_app_domain(app_id, env, &hostname, path_prefix, target_port, tls_mode, domain_type).await {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    };
+    let domain_id = row.get::<_, Uuid>("domain_id").to_string();
+    let _ = state.db.upsert_ingress_route(app_id, env, &hostname, path_prefix, None, target_port, None, true, "api").await;
+
+    let cf_status = cloudflare::connection_status();
+    let (status, dns_status, verification_status, certificate_status, record_id, used_zone, last_error) = match cf_status {
+        Ok(info) if info.get("configured") == Some(&Value::Bool(true)) => {
+            let zid = zone_id.map(|s| s.to_string()).or_else(|| info.get("defaultZoneId").and_then(|v| v.as_str()).map(|s| s.to_string()));
+            let target = std::env::var("APP_DNS_TARGET")
+                .ok().filter(|s| !s.trim().is_empty())
+                .or_else(|| info.get("dnsTarget").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                .unwrap_or_default();
+            match (zid.clone(), target) {
+                (Some(z), t) if !t.trim().is_empty() => {
+                    match cloudflare::ensure_record(&z, &hostname, t.trim(), proxied) {
+                        Ok(res) => {
+                            let rec = res.get("recordId").and_then(|v| v.as_str()).map(|s| s.to_string());
+                            ("ACTIVE".to_string(), "created".to_string(), "pending".to_string(),
+                             if proxied { "managed".to_string() } else { "none".to_string() }, rec, Some(z), None)
+                        }
+                        Err(e) => ("ERROR".to_string(), "failed".to_string(), "failed".to_string(),
+                             "none".to_string(), None, Some(z), Some(e)),
+                    }
+                }
+                _ => ("PENDING".to_string(), "pending".to_string(), "pending".to_string(),
+                      "pending".to_string(), None, None, Some("Cloudflare zone or tunnel target not configured".to_string())),
+            }
+        }
+        _ => ("PENDING".to_string(), "pending".to_string(), "pending".to_string(),
+              "pending".to_string(), None, None, Some("Cloudflare not connected".to_string())),
+    };
+    let updated = state.db.update_app_domain(
+        &domain_id, domain_type, used_zone.as_deref(), record_id.as_deref(), proxied,
+        &status, &dns_status, &verification_status, &certificate_status, last_error.as_deref(),
+    ).await.unwrap_or(row);
+    let _ = state.db.record_event(app_id, None, "domain_saved", &json!({"hostname": hostname, "environmentName": env, "domainType": domain_type}), Some(actor), None).await;
+    Json(row_json(&updated, DOMAIN_FIELDS)).into_response()
+}
+
+pub async fn delete_app_domain(State(state): State<AppState>, Extension(identity): Extension<auth::Identity>, Path(domain_id): Path<String>, Json(payload): Json<serde_json::Value>) -> Response {
+    let actor = actor_name(&identity);
+    let confirm = payload.get("confirmDeleteDns").and_then(|v| v.as_bool()).unwrap_or(false);
+    let row = match state.db.get_app_domain(&domain_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error":"domain not found"}))).into_response(),
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    };
+    let hostname = row.get::<_, String>("hostname");
+    let path_prefix = row.get::<_, String>("path_prefix");
+    let app_id = row.get::<_, Uuid>("app_id").to_string();
+    let zone_id: Option<String> = row.try_get("cloudflare_zone_id").ok().flatten();
+    let record_id: Option<String> = row.try_get("cloudflare_record_id").ok().flatten();
+    let mut dns_error: Option<String> = None;
+    if confirm {
+        if let Ok(info) = cloudflare::connection_status() {
+            if info.get("configured") == Some(&Value::Bool(true)) {
+                let zid = zone_id.or_else(|| info.get("defaultZoneId").and_then(|v| v.as_str()).map(|s| s.to_string()));
+                if let Some(z) = zid {
+                    if let Err(e) = cloudflare::delete_record(&z, record_id.as_deref(), Some(&hostname)) {
+                        dns_error = Some(e);
+                    }
+                }
+            }
+        }
+    }
+    let _ = state.db.disable_ingress_route(&hostname, &path_prefix).await;
+    if let Err(e) = state.db.delete_app_domain(&domain_id).await {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
+    }
+    let _ = state.db.record_event(&app_id, None, "domain_deleted", &json!({"hostname": hostname, "dnsDeleted": confirm && dns_error.is_none()}), Some(actor), None).await;
+    Json(json!({"ok": true, "hostname": hostname, "dnsError": dns_error})).into_response()
+}
+
+pub async fn generate_app_domain(State(state): State<AppState>, Extension(identity): Extension<auth::Identity>, Json(payload): Json<serde_json::Value>) -> Response {
+    let app_id = payload.get("appId").and_then(|v| v.as_str()).unwrap_or("");
+    let app_name = payload.get("appName").and_then(|v| v.as_str()).unwrap_or("");
+    let env = payload.get("environmentName").and_then(|v| v.as_str()).unwrap_or("default");
+    let target_port = payload.get("targetPort").and_then(|v| v.as_i64()).unwrap_or(80) as i32;
+    let platform_domain = match state.db.get_platform_setting("cloudflare.platform_domain").await {
+        Ok(Some(d)) if !d.trim().is_empty() => d.trim().to_lowercase(),
+        _ => return (StatusCode::BAD_REQUEST, Json(json!({"error":"platformDomain not configured"}))).into_response(),
+    };
+    let slug: String = app_name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() { return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid appName"}))).into_response(); }
+    let hostname = format!("{}.{}", slug, platform_domain);
+    let body = json!({
+        "appId": app_id, "environmentName": env, "hostname": hostname,
+        "targetPort": target_port, "domainType": "generated", "proxied": true,
+        "tlsMode": "managed",
+    });
+    create_app_domain(State(state.clone()), Extension(identity), Json(body)).await
+}
+
+pub async fn cloudflare_status(State(state): State<AppState>) -> Response {
+    let _ = &state;
+    match cloudflare::connection_status() {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn cloudflare_connect(State(state): State<AppState>, Json(payload): Json<serde_json::Value>) -> Response {
+    let token = payload.get("token").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if token.is_empty() { return (StatusCode::BAD_REQUEST, Json(json!({"error":"token required"}))).into_response(); }
+    let default_zone = payload.get("cloudflareZoneId").and_then(|v| v.as_str());
+    let platform_domain = payload.get("platformDomain").and_then(|v| v.as_str());
+    match cloudflare::connect(token, None, default_zone) {
+        Ok(result) => {
+            if let Some(zones) = result.get("zones") {
+                let _ = state.db.replace_cloudflare_zones(zones.as_array().cloned().unwrap_or_default().as_slice()).await;
+            }
+            if let Some(d) = platform_domain {
+                let d = d.trim().to_lowercase().trim_end_matches('.').to_string();
+                if !d.is_empty() {
+                    let _ = state.db.set_platform_setting("cloudflare.platform_domain", &d).await;
+                }
+            }
+            if let Some(z) = default_zone {
+                let _ = state.db.set_platform_setting("cloudflare.default_zone_id", z).await;
+            }
+            Json(result).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn cloudflare_zones(State(state): State<AppState>) -> Response {
+    match cloudflare::list_zones() {
+        Ok(result) => {
+            if let Some(zones) = result.get("zones") {
+                let _ = state.db.replace_cloudflare_zones(zones.as_array().cloned().unwrap_or_default().as_slice()).await;
+            }
+            Json(result).into_response()
+        }
+        Err(e) => {
+            // fall back to cached zones in control DB
+            match state.db.list_cloudflare_zones().await {
+                Ok(rows) if !rows.is_empty() => Json(json!({"zones": rows.iter().map(|r| json!({
+                    "id": r.get::<_, String>("zone_id"), "name": r.get::<_, String>("name"),
+                    "status": r.try_get::<_, Option<String>>("status").ok().flatten(),
+                })).collect::<Vec<_>>(), "cached": true})).into_response(),
+                _ => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+            }
+        }
+    }
+}
+
+pub async fn cloudflare_disconnect(State(state): State<AppState>) -> Response {
+    match cloudflare::disconnect() {
+        Ok(v) => {
+            let _ = state.db.delete_platform_setting("cloudflare.api_token.enc").await;
+            Json(v).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn cloudflare_platform_domain(State(state): State<AppState>, Json(payload): Json<serde_json::Value>) -> Response {
+    let domain = payload.get("platformDomain").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase().trim_end_matches('.').to_string();
+    if domain.is_empty() || !valid_hostname(&domain) || domain.matches('.').count() < 1 {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid platformDomain"}))).into_response();
+    }
+    match cloudflare::set_platform_domain(&domain) {
+        Ok(v) => {
+            let _ = state.db.set_platform_setting("cloudflare.platform_domain", &domain).await;
+            Json(v).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn cloudflare_dns_target(State(state): State<AppState>, Json(payload): Json<serde_json::Value>) -> Response {
+    let target = payload.get("target").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase().trim_end_matches('.').to_string();
+    if target.is_empty() || !valid_hostname(&target) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid target"}))).into_response();
+    }
+    match cloudflare::set_dns_target(&target) {
+        Ok(v) => {
+            let _ = state.db.set_platform_setting("cloudflare.dns_target", &target).await;
+            Json(v).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+pub async fn cloudflare_default_zone(State(state): State<AppState>, Json(payload): Json<serde_json::Value>) -> Response {
+    let zone_id = payload.get("cloudflareZoneId").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if zone_id.is_empty() { return (StatusCode::BAD_REQUEST, Json(json!({"error":"cloudflareZoneId required"}))).into_response(); }
+    match cloudflare::set_default_zone(zone_id) {
+        Ok(v) => {
+            let _ = state.db.set_platform_setting("cloudflare.default_zone_id", zone_id).await;
+            Json(v).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
     }

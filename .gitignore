@@ -40,3 +40,8 @@ session-*.md
 
 # Rust
 dashboard-rs/target/
+
+# Generated dashboard builds / local deploy artifacts
+dashboard/dist/
+dashboard-next/out/
+~/

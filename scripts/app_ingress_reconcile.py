@@ -198,6 +198,27 @@ def main(argv: list[str] | None = None) -> int:
                     target_node_id=r.get("target_node_id"), environment_name=r.get("environment_name", "default"),
                     enabled=True, source=r.get("source", "reconciler"), leader_generation=status.get("generation"),
                 )
+        # Reflect routing state on active domains (DNS records are kept when an app stops).
+        resolved_by_host = {str(r.get("hostname")): r for r in resolved}
+        for d in domains:
+            if str(d.get("status") or "").upper() == "REMOVED":
+                continue
+            route = resolved_by_host.get(str(d.get("hostname") or ""))
+            if not route:
+                continue
+            has_target = bool(route.get("target_host"))
+            with registry_conn.cursor() as cur:
+                cur.execute(
+                    f"""UPDATE {platform.REGISTRY_SCHEMA}.application_domains
+                        SET verification_status=%s, certificate_status=%s, last_checked_at=now(), updated_at=now()
+                        WHERE domain_id=%s AND deleted_at IS NULL""",
+                    (
+                        "verified" if has_target else "unavailable",
+                        "active" if has_target else "pending",
+                        str(d["domain_id"]),
+                    ),
+                )
+        registry_conn.commit()
         control_conn.commit()
     config = render(resolved)
     out_path = Path(args.output)

@@ -10,7 +10,7 @@ DASHBOARD_NEXT="$ROOT/dashboard-next"
 DASHBOARD_NEXT_OUT="$DASHBOARD_NEXT/out"
 DEPLOY_ROOT="~/fleetmon/dashboard"
 DEPLOY_ABS="/data/home/fleetmon/dashboard"
-SCRIPTS="dashboard_server.py dashboard_service.py cloudflare_tunnel.py leadership.py lease.py fleet_monitor.py infra_registry.py recovery_jobs.py rotation.py"
+SCRIPTS="dashboard_server.py dashboard_service.py cloudflare_tunnel.py leadership.py lease.py fleet_monitor.py infra_registry.py recovery_jobs.py rotation.py app_platform.py app_platform_service.py app_ingress_reconcile.py app_dns_reconcile.py app_cloudflare.py cloudflare_api.py"
 SERVICES="dashboard.service cloudflare-tunnel.service"
 
 # VM SSH configs from registry

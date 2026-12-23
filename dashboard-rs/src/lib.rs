@@ -7,6 +7,7 @@
 
 pub mod api;
 pub mod auth;
+pub mod cloudflare;
 pub mod config;
 pub mod db;
 pub mod models;
@@ -92,6 +93,14 @@ pub async fn openapi_spec() -> impl IntoResponse {
                 "get": {"summary": "List domains", "tags": ["platform"]},
                 "post": {"summary": "Create domain", "tags": ["platform"]}
             },
+            "/api/v1/domains/generate": {"post": {"summary": "Generate subdomain", "tags": ["platform"]}},
+            "/api/v1/domains/{id}": {"delete": {"summary": "Delete domain", "tags": ["platform"]}},
+            "/api/v1/cloudflare/status": {"get": {"summary": "Cloudflare connection status", "tags": ["platform"]}},
+            "/api/v1/cloudflare/connect": {"post": {"summary": "Connect Cloudflare", "tags": ["platform"]}, "delete": {"summary": "Disconnect Cloudflare", "tags": ["platform"]}},
+            "/api/v1/cloudflare/zones": {"get": {"summary": "List Cloudflare zones", "tags": ["platform"]}},
+            "/api/v1/cloudflare/platform-domain": {"post": {"summary": "Set platform domain", "tags": ["platform"]}},
+            "/api/v1/cloudflare/default-zone": {"post": {"summary": "Set default zone", "tags": ["platform"]}},
+            "/api/v1/cloudflare/dns-target": {"post": {"summary": "Set DNS tunnel target", "tags": ["platform"]}},
             "/api/v1/ingress/routes": {"get": {"summary": "List ingress routes", "tags": ["platform"]}},
             "/api/v1/platform/audit": {"get": {"summary": "List platform audit events", "tags": ["platform"]}},
             "/api/v1/events": {"get": {"summary": "List events", "tags": ["platform"]}},
@@ -148,6 +157,14 @@ pub async fn run_dashboard_server() {
         .route("/api/v1/notification-subscriptions", get(api::list_notification_subscriptions).post(api::create_notification_subscription))
         .route("/api/v1/notification-deliveries", get(api::list_notification_deliveries))
         .route("/api/v1/domains", get(api::list_app_domains).post(api::create_app_domain))
+        .route("/api/v1/domains/generate", post(api::generate_app_domain))
+        .route("/api/v1/domains/:id", axum::routing::delete(api::delete_app_domain))
+        .route("/api/v1/cloudflare/status", get(api::cloudflare_status))
+        .route("/api/v1/cloudflare/connect", post(api::cloudflare_connect).delete(api::cloudflare_disconnect))
+        .route("/api/v1/cloudflare/zones", get(api::cloudflare_zones))
+        .route("/api/v1/cloudflare/platform-domain", post(api::cloudflare_platform_domain))
+        .route("/api/v1/cloudflare/default-zone", post(api::cloudflare_default_zone))
+        .route("/api/v1/cloudflare/dns-target", post(api::cloudflare_dns_target))
         .route("/api/v1/ingress/routes", get(api::list_ingress_routes))
         .route("/api/v1/webhook-deliveries", get(api::list_webhook_deliveries))
         .route("/api/v1/platform/audit", get(api::list_platform_audit))

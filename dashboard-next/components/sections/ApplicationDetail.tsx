@@ -82,6 +82,10 @@ export default function ApplicationDetail() {
   const { data: opsData, loading: opsLoading, reload: reloadOps } = useDashboardData<{ operations: Operation[]; count: number }>(appId ? `/api/v1/applications/${encodeURIComponent(appId)}/operations` : '', refreshKey);
   const { data: obsData, loading: obsLoading, reload: reloadObs } = useDashboardData<{ observations: Observation[]; count: number }>(appId ? `/api/v1/applications/${encodeURIComponent(appId)}/observations` : '', refreshKey);
   const { data: eventsData, loading: eventsLoading, reload: reloadEvents } = useDashboardData<{ events: Event[]; count: number }>(appId ? `/api/v1/applications/${encodeURIComponent(appId)}/events` : '', refreshKey);
+  const { data: domainsData, reload: reloadDomains } = useDashboardData<{ domains: any[] }>(appId ? `/api/v1/domains?appId=${encodeURIComponent(appId)}` : '', refreshKey);
+  const { data: routesData } = useDashboardData<{ routes: any[] }>(appId ? `/api/v1/ingress/routes?appId=${encodeURIComponent(appId)}` : '', refreshKey);
+  const appDomains = domainsData?.domains || [];
+  const appRoutes = routesData?.routes || [];
 
   const [tab, setTab] = useState<'overview' | 'containers' | 'logs' | 'deployments' | 'resources' | 'configuration' | 'events'>('overview');
   const [submitting, setSubmitting] = useState(false);
@@ -236,6 +240,35 @@ export default function ApplicationDetail() {
                 </table>
               ) : (
                 <div className="empty-state">No placement data available</div>
+              )}
+            </div>
+          </div>
+          <div className="card">
+            <div className="card-header">Domain &amp; Public Access</div>
+            <div className="card-body">
+              {appDomains.length ? (
+                <table>
+                  <thead><tr><th>Domain</th><th>Public URL</th><th>HTTPS</th><th>Worker</th><th>DNS</th><th>Config</th><th>Actions</th></tr></thead>
+                  <tbody>
+                    {appDomains.map((d: any) => {
+                      const route = appRoutes.find((r: any) => r.hostname === d.hostname);
+                      const url = `https://${d.hostname}${d.pathPrefix && d.pathPrefix !== '/' ? d.pathPrefix : ''}`;
+                      return (
+                        <tr key={d.domainId}>
+                          <td className="mono">{d.hostname}</td>
+                          <td className="mono">{url}</td>
+                          <td>{d.certificateStatus || (d.tlsEnabled ? 'managed' : 'none')}</td>
+                          <td className="mono">{route?.targetNodeId || route?.targetHost || '—'}</td>
+                          <td>{d.dnsStatus || 'pending'}</td>
+                          <td>{d.status}{d.lastError ? ` — ${d.lastError}` : ''}</td>
+                          <td><button onClick={() => { navigator.clipboard?.writeText(url); showToast('URL copied', 'success'); }}>Copy URL</button></td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              ) : (
+                <div className="empty-state">No domain assigned yet. Configure one in Domains.</div>
               )}
             </div>
           </div>

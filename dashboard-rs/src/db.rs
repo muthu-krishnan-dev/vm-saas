@@ -895,25 +895,147 @@ impl Db {
         let client = self.registry().await?;
         let app_uuid = match app_id { Some(v) => Some(uuid::Uuid::parse_str(v).map_err(|e| format!("invalid app_id: {e}"))?), None => None };
         let sql = format!(
-            "SELECT domain_id, app_id, environment_name, hostname, path_prefix, target_port, tls_enabled, tls_enabled AS tls_mode, status, dns_record_id, last_error, config, true AS enabled, created_at, updated_at \
+            "SELECT domain_id, app_id, environment_name, hostname, path_prefix, target_port, tls_enabled, tls_enabled AS tls_mode, status, dns_record_id, last_error, config, true AS enabled, created_at, updated_at, \
+             domain_type, cloudflare_zone_id, cloudflare_record_id, proxied, dns_status, verification_status, certificate_status, last_checked_at \
              FROM {}.application_domains WHERE deleted_at IS NULL AND ($1::uuid IS NULL OR app_id=$1::uuid) ORDER BY hostname",
             self.registry_schema
         );
         client.query(&sql, &[&app_uuid]).await.map_err(db_err)
     }
 
-    pub async fn create_app_domain(&self, app_id: &str, environment_name: &str, hostname: &str, path_prefix: &str, target_port: i32, tls_mode: &str) -> Result<Row, String> {
+    pub async fn create_app_domain(&self, app_id: &str, environment_name: &str, hostname: &str, path_prefix: &str, target_port: i32, tls_mode: &str, domain_type: &str) -> Result<Row, String> {
         let app_uuid = uuid::Uuid::parse_str(app_id).map_err(|e| format!("invalid app_id: {e}"))?;
         let client = self.registry().await?;
         let tls_enabled = !matches!(tls_mode, "disabled" | "off" | "false");
         let sql = format!(
-            "INSERT INTO {}.application_domains (app_id, environment_name, hostname, path_prefix, target_port, tls_enabled) \
-             VALUES ($1,$2,$3,$4,$5,$6) \
-             ON CONFLICT (hostname, path_prefix) WHERE deleted_at IS NULL DO UPDATE SET app_id=EXCLUDED.app_id, environment_name=EXCLUDED.environment_name, target_port=EXCLUDED.target_port, tls_enabled=EXCLUDED.tls_enabled, updated_at=now() \
-             RETURNING domain_id, app_id, environment_name, hostname, path_prefix, target_port, tls_enabled, tls_enabled AS tls_mode, status, dns_record_id, last_error, config, true AS enabled, created_at, updated_at",
+            "INSERT INTO {}.application_domains (app_id, environment_name, hostname, path_prefix, target_port, tls_enabled, domain_type) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7) \
+             ON CONFLICT (hostname, path_prefix) WHERE deleted_at IS NULL DO UPDATE SET app_id=EXCLUDED.app_id, environment_name=EXCLUDED.environment_name, target_port=EXCLUDED.target_port, tls_enabled=EXCLUDED.tls_enabled, domain_type=EXCLUDED.domain_type, updated_at=now() \
+             RETURNING domain_id, app_id, environment_name, hostname, path_prefix, target_port, tls_enabled, tls_enabled AS tls_mode, status, dns_record_id, last_error, config, true AS enabled, created_at, updated_at, \
+             domain_type, cloudflare_zone_id, cloudflare_record_id, proxied, dns_status, verification_status, certificate_status, last_checked_at",
             self.registry_schema
         );
-        client.query_one(&sql, &[&app_uuid, &environment_name, &hostname, &path_prefix, &target_port, &tls_enabled]).await.map_err(db_err)
+        client.query_one(&sql, &[&app_uuid, &environment_name, &hostname, &path_prefix, &target_port, &tls_enabled, &domain_type]).await.map_err(db_err)
+    }
+
+    pub async fn get_platform_setting(&self, key: &str) -> Result<Option<String>, String> {
+        let client = self.control().await?;
+        let sql = format!(
+            "SELECT value FROM {}.platform_settings WHERE key=$1",
+            self.control_schema
+        );
+        let row = client.query_opt(&sql, &[&key]).await.map_err(db_err)?;
+        Ok(row.map(|r| r.get::<_, String>("value")))
+    }
+
+    pub async fn set_platform_setting(&self, key: &str, value: &str) -> Result<(), String> {
+        let client = self.control().await?;
+        let sql = format!(
+            "INSERT INTO {}.platform_settings (key, value) VALUES ($1,$2) \
+             ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()",
+            self.control_schema
+        );
+        client.execute(&sql, &[&key, &value]).await.map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn delete_platform_setting(&self, key: &str) -> Result<(), String> {
+        let client = self.control().await?;
+        let sql = format!("DELETE FROM {}.platform_settings WHERE key=$1", self.control_schema);
+        client.execute(&sql, &[&key]).await.map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn replace_cloudflare_zones(&self, zones: &[serde_json::Value]) -> Result<(), String> {
+        let mut client = self.control().await?;
+        let tx = client.transaction().await.map_err(db_err)?;
+        let clear = format!("DELETE FROM {}.cloudflare_zones", self.control_schema);
+        tx.execute(&clear, &[]).await.map_err(db_err)?;
+        let insert = format!(
+            "INSERT INTO {}.cloudflare_zones (zone_id, name, status) VALUES ($1,$2,$3) \
+             ON CONFLICT (zone_id) DO UPDATE SET name=EXCLUDED.name, status=EXCLUDED.status",
+            self.control_schema
+        );
+        for z in zones {
+            let id = z.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let name = z.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let status = z.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            if id.is_empty() { continue; }
+            tx.execute(&insert, &[&id, &name, &status]).await.map_err(db_err)?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    pub async fn list_cloudflare_zones(&self) -> Result<Vec<Row>, String> {
+        let client = self.control().await?;
+        let sql = format!(
+            "SELECT zone_id, name, status, created_at FROM {}.cloudflare_zones ORDER BY name",
+            self.control_schema
+        );
+        client.query(&sql, &[]).await.map_err(db_err)
+    }
+
+    pub async fn update_app_domain(
+        &self,
+        domain_id: &str,
+        domain_type: &str,
+        cloudflare_zone_id: Option<&str>,
+        cloudflare_record_id: Option<&str>,
+        proxied: bool,
+        status: &str,
+        dns_status: &str,
+        verification_status: &str,
+        certificate_status: &str,
+        last_error: Option<&str>,
+    ) -> Result<Row, String> {
+        let uuid = uuid::Uuid::parse_str(domain_id).map_err(|e| format!("invalid domain_id: {e}"))?;
+        let client = self.registry().await?;
+        let sql = format!(
+            "UPDATE {}.application_domains SET domain_type=$2, cloudflare_zone_id=$3, cloudflare_record_id=$4, \
+             proxied=$5, status=$6, dns_status=$7, verification_status=$8, certificate_status=$9, \
+             last_error=$10, last_checked_at=now(), updated_at=now() WHERE domain_id=$1 \
+             RETURNING domain_id, app_id, environment_name, hostname, path_prefix, target_port, tls_enabled, \
+             tls_enabled AS tls_mode, status, dns_record_id, last_error, config, true AS enabled, created_at, updated_at",
+            self.registry_schema
+        );
+        client.query_one(&sql, &[&uuid, &domain_type, &cloudflare_zone_id, &cloudflare_record_id, &proxied, &status, &dns_status, &verification_status, &certificate_status, &last_error]).await.map_err(db_err)
+    }
+
+    pub async fn delete_app_domain(&self, domain_id: &str) -> Result<Option<String>, String> {
+        let uuid = uuid::Uuid::parse_str(domain_id).map_err(|e| format!("invalid domain_id: {e}"))?;
+        let client = self.registry().await?;
+        let sql = format!(
+            "UPDATE {}.application_domains SET deleted_at=now(), status='REMOVED', updated_at=now() \
+             WHERE domain_id=$1 AND deleted_at IS NULL RETURNING hostname",
+            self.registry_schema
+        );
+        let row = client.query_opt(&sql, &[&uuid]).await.map_err(db_err)?;
+        Ok(row.map(|r| r.get::<_, String>("hostname")))
+    }
+
+    pub async fn get_app_domain(&self, domain_id: &str) -> Result<Option<Row>, String> {
+        let uuid = uuid::Uuid::parse_str(domain_id).map_err(|e| format!("invalid domain_id: {e}"))?;
+        let client = self.registry().await?;
+        let sql = format!(
+            "SELECT domain_id, app_id, environment_name, hostname, path_prefix, target_port, tls_enabled, \
+             tls_enabled AS tls_mode, status, dns_record_id, last_error, config, true AS enabled, created_at, updated_at, \
+             domain_type, cloudflare_zone_id, cloudflare_record_id, proxied, dns_status, verification_status, certificate_status \
+             FROM {}.application_domains WHERE domain_id=$1 AND deleted_at IS NULL",
+            self.registry_schema
+        );
+        Ok(client.query_opt(&sql, &[&uuid]).await.map_err(db_err)?)
+    }
+
+    pub async fn disable_ingress_route(&self, hostname: &str, path_prefix: &str) -> Result<(), String> {
+        let client = self.control().await?;
+        let sql = format!(
+            "UPDATE {}.ingress_desired_routes SET enabled=false, updated_at=now() \
+             WHERE hostname=$1 AND path_prefix=$2",
+            self.control_schema
+        );
+        client.execute(&sql, &[&hostname, &path_prefix]).await.map_err(db_err)?;
+        Ok(())
     }
 
     pub async fn list_ingress_routes(&self, app_id: Option<&str>) -> Result<Vec<Row>, String> {

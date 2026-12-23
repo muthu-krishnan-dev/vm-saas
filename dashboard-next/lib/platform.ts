@@ -14,10 +14,22 @@ export interface DomainRecord {
   environmentName?: string;
   targetPort: number;
   tlsEnabled?: boolean;
+  tlsMode?: string;
   status: string;
   dnsRecordId?: string | null;
   lastError?: string | null;
+  config?: Record<string, unknown>;
+  enabled?: boolean;
   createdAt?: string;
+  updatedAt?: string;
+  domainType?: 'custom' | 'generated';
+  cloudflareZoneId?: string | null;
+  cloudflareRecordId?: string | null;
+  proxied?: boolean;
+  dnsStatus?: string;
+  verificationStatus?: string;
+  certificateStatus?: string;
+  lastCheckedAt?: string | null;
 }
 
 export interface DeploymentRequest {
@@ -132,11 +144,27 @@ export async function fetchPlatformData(appId: string): Promise<PlatformData> {
   };
 }
 
-export async function createDomain(appId: string, input: { hostname: string; targetPort: number; environmentName?: string }): Promise<void> {
-  await apiFetch('/api/v1/domains', {
+export async function createDomain(appId: string, input: { hostname: string; targetPort: number; environmentName?: string; domainType?: 'custom' | 'generated'; cloudflareZoneId?: string; proxied?: boolean }): Promise<DomainRecord> {
+  return apiFetch<DomainRecord>('/api/v1/domains', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ appId, ...input }),
+  });
+}
+
+export async function generateDomain(appId: string, appName: string, targetPort?: number): Promise<DomainRecord> {
+  return apiFetch<DomainRecord>('/api/v1/domains/generate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ appId, appName, targetPort: targetPort || 80 }),
+  });
+}
+
+export async function deleteDomain(domainId: string, confirmDeleteDns: boolean): Promise<void> {
+  await apiFetch(`/api/v1/domains/${encodeURIComponent(domainId)}`, {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ confirmDeleteDns }),
   });
 }
 
