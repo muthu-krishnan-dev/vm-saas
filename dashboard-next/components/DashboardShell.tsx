@@ -107,6 +107,7 @@ const sections = [
   { id: 'deployments', label: 'Deployments', icon: '🚀' },
   { id: 'platform', label: 'Platform', icon: '🧩' },
   { id: 'events', label: 'Events', icon: '📋' },
+  { id: 'domains', label: 'Domains', icon: '🌐' },
   { id: 'images', label: 'Images', icon: '🐳' },
   { id: 'volumes', label: 'Volumes', icon: '💾' },
   { id: 'scheduling', label: 'Scheduling', icon: '📅' },
