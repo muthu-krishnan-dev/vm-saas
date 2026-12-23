@@ -112,6 +112,9 @@ deploy_vm() {
   # Create directories
   run "$ssh_cmd 'mkdir -p $DEPLOY_ROOT/scripts $DEPLOY_ROOT/dashboard/dist $DEPLOY_ROOT/dashboard/next-dist $DEPLOY_ROOT/secrets $DEPLOY_ROOT/state $DEPLOY_ROOT/logs'"
 
+  # Ensure Python runtime dependencies for controller helpers
+  run "$ssh_cmd 'python3 -c \"import cryptography, psycopg, yaml\" 2>/dev/null || python3 -m pip install --user --break-system-packages --quiet --disable-pip-version-check cryptography \"psycopg[binary]\" pyyaml'"
+
   if [[ $local_mode -eq 1 ]]; then
     run "cp $DASHBOARD_DIST/index.html $DASHBOARD_DIST/login.html $DASHBOARD_DIST/app.css $DASHBOARD_DIST/app.js $DEPLOY_ROOT/dashboard/dist/"
     run "cp -r $DASHBOARD_NEXT_OUT/. $DEPLOY_ROOT/dashboard/next-dist/"
@@ -226,6 +229,7 @@ SVC
   run "$ssh_cmd 'if ! command -v cloudflared >/dev/null 2>&1; then echo \"Installing cloudflared...\"; curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg | sudo tee /usr/share/keyrings/cloudflare-main.gpg >/dev/null; echo \"deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared noble main\" | sudo tee /etc/apt/sources.list.d/cloudflared.list >/dev/null; sudo apt-get update && sudo apt-get install -y cloudflared; else echo \"cloudflared already installed\"; fi'"
   run "$ssh_cmd 'sudo systemctl daemon-reload'"
   run "$ssh_cmd 'sudo systemctl enable --now dashboard.service'"
+  run "$ssh_cmd 'sudo systemctl restart dashboard.service'"
 
   echo "Deployed to $name"
 }
